@@ -82,7 +82,7 @@ jobs:
       - name: Generate checksums
         shell: pwsh
         run: |
-          Get-ChildItem packages/electron/dist -File -Include *.exe,*.blockmap,latest.yml |
+          Get-ChildItem packages/electron/dist/*.exe,packages/electron/dist/*.blockmap,packages/electron/dist/latest.yml -File |
             Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } |
             Set-Content packages/electron/dist/SHA256SUMS.txt -Encoding ascii
