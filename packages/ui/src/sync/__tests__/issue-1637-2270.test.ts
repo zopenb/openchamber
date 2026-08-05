@@ -137,6 +137,30 @@ describe("issue #1637 — server returns directory, server value wins", () => {
     })
     expect(registerSessionDirectoryCalls).toEqual([{ sessionID: "ses_1637_b", directory: "/projects/gamma" }])
   })
+
+  test("non-activating creation still registers and indexes the canonical session", async () => {
+    nextCreateSessionResponse = {
+      id: "ses_background_draft",
+      time: { created: 1 },
+      directory: "/projects/canonical",
+    } as Session
+
+    const result = await createSession(
+      "background draft",
+      "/projects/requested",
+      null,
+      undefined,
+      { activateSession: false },
+    )
+
+    expect(result?.id).toBe("ses_background_draft")
+    expect(setCurrentSessionCalls).toHaveLength(0)
+    expect(registerSessionDirectoryCalls).toEqual([
+      { sessionID: "ses_background_draft", directory: "/projects/canonical" },
+    ])
+    expect(markSessionAsOpenChamberCreatedCalls).toEqual(["ses_background_draft"])
+    expect(upsertSessionCalls.map((session) => session.id)).toEqual(["ses_background_draft"])
+  })
 })
 
 describe("issue #1637 — no directoryOverride, no server directory", () => {

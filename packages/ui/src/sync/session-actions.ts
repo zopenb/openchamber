@@ -404,18 +404,23 @@ function isAmbiguousSendFailure(error: unknown): boolean {
 // pipeline recovers within a second. While waiting, run bounded health probes
 // inside the same grace window so stale disconnected state can recover quickly.
 const CONNECTION_GRACE_MS = 2000
-export async function waitForConnectionOrThrow(): Promise<void> {
+export async function waitForConnectionOrThrow(expectedRuntimeKey?: string): Promise<void> {
   const deadline = Date.now() + CONNECTION_GRACE_MS
   while (Date.now() < deadline) {
+    if (isStaleRuntime(expectedRuntimeKey)) throw new Error("runtime changed")
     if (useConfigStore.getState().isConnected) return
     const remainingMs = deadline - Date.now()
     if (remainingMs <= 0) break
-    if (await useConfigStore.getState().probeConnection({ timeoutMs: Math.min(500, remainingMs) })) return
+    if (await useConfigStore.getState().probeConnection({ timeoutMs: Math.min(500, remainingMs) })) {
+      if (isStaleRuntime(expectedRuntimeKey)) throw new Error("runtime changed")
+      return
+    }
     const sleepMs = Math.min(100, deadline - Date.now())
     if (sleepMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, sleepMs))
     }
   }
+  if (isStaleRuntime(expectedRuntimeKey)) throw new Error("runtime changed")
   throw connectionLostError()
 }
 
@@ -642,7 +647,9 @@ export async function createSession(
   directoryOverride?: string | null,
   parentID?: string | null,
   metadata?: Record<string, unknown>,
+  options?: { activateSession?: boolean; expectedRuntimeKey?: string; reconcileSession?: boolean },
 ): Promise<Session | null> {
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   try {
     // Capture the effective directory used for session creation so we can fall
     // back to it when the server response omits the `directory` field.
@@ -656,20 +663,47 @@ export async function createSession(
       metadata,
     }, effectiveDirectory)
 
-    const sessionDirectory = (session as { directory?: string | null }).directory ?? effectiveDirectory ?? null
-    // Pre-populate routing index so SSE events arriving before session.created
-    // can be routed to the correct child store
-    if (sessionDirectory) {
-      registerSessionDirectory(session.id, sessionDirectory)
+    const sessionWithDirectory = withSessionDirectory(session, effectiveDirectory)
+    if (options?.reconcileSession !== false) {
+      reconcileCreatedSession(sessionWithDirectory, {
+        activateSession: options?.activateSession,
+        expectedRuntimeKey: options?.expectedRuntimeKey,
+      })
     }
-    useSessionUIStore.getState().setCurrentSession(session.id, sessionDirectory)
-    useSessionUIStore.getState().markSessionAsOpenChamberCreated(session.id)
-    useGlobalSessionsStore.getState().upsertSession(session)
-    return session
+    return sessionWithDirectory
   } catch (error) {
+    if (isStaleRuntime(options?.expectedRuntimeKey)) throw error
     console.error("[session-actions] createSession failed", error)
     return null
   }
+}
+
+function withSessionDirectory(session: Session, fallbackDirectory?: string | null): Session {
+  const sessionDirectory = (session as { directory?: string | null }).directory ?? fallbackDirectory ?? null
+  return sessionDirectory && !(session as { directory?: string | null }).directory
+    ? { ...session, directory: sessionDirectory } as Session
+    : session
+}
+
+/**
+ * Publish a confirmed session creation only into the runtime that created it.
+ * A draft materialization may receive the server response after the user has
+ * switched runtimes; its cached result calls this again when that runtime is
+ * active, avoiding both cross-runtime state mutation and duplicate creation.
+ */
+export function reconcileCreatedSession(
+  session: Session,
+  options?: { activateSession?: boolean; expectedRuntimeKey?: string },
+): boolean {
+  if (isStaleRuntime(options?.expectedRuntimeKey)) return false
+  const sessionDirectory = (session as { directory?: string | null }).directory ?? null
+  if (sessionDirectory) registerSessionDirectory(session.id, sessionDirectory)
+  if (options?.activateSession !== false) {
+    useSessionUIStore.getState().setCurrentSession(session.id, sessionDirectory)
+  }
+  useSessionUIStore.getState().markSessionAsOpenChamberCreated(session.id)
+  useGlobalSessionsStore.getState().upsertSession(session)
+  return true
 }
 
 /**
@@ -1186,14 +1220,17 @@ export async function optimisticSend(input: {
   onOptimisticInsert?: () => void
   onMessageID?: (messageID: string) => void
   beforeOptimisticInsert?: () => void
+  expectedRuntimeKey?: string
   /** The actual API call — receives the optimistic messageID so the server can use the same ID */
   send: (messageID: string) => Promise<void>
 }): Promise<void> {
+  if (isStaleRuntime(input.expectedRuntimeKey)) throw new Error("runtime changed")
   if (!_optimisticAdd || !_optimisticRemove) {
     throw new Error("Optimistic refs not set — is useSync() mounted?")
   }
 
-  await waitForConnectionOrThrow()
+  await waitForConnectionOrThrow(input.expectedRuntimeKey)
+  if (isStaleRuntime(input.expectedRuntimeKey)) throw new Error("runtime changed")
   input.beforeOptimisticInsert?.()
 
   const targetDirectory = input.directory ?? dir()
@@ -1277,9 +1314,16 @@ export async function optimisticSend(input: {
     },
   })
 
+  let requestDispatched = false
   try {
+    if (isStaleRuntime(input.expectedRuntimeKey)) throw new Error("runtime changed")
+    requestDispatched = true
     await input.send(messageID)
   } catch (error) {
+    // Once dispatch has started, a runtime switch cannot prove that the old
+    // runtime rejected the request. Treat it as accepted-but-unreconciled so a
+    // queue/composer does not retry a prompt the server may already be running.
+    if (requestDispatched && isStaleRuntime(input.expectedRuntimeKey)) return
     const status = getErrorStatus(error)
     const ambiguousFailure = isAmbiguousSendFailure(error)
     const acceptedRecords = ambiguousFailure
@@ -1463,21 +1507,30 @@ export async function respondToPermission(
 export async function dismissPermission(
   sessionId: string,
   requestId: string,
+  options?: { expectedRuntimeKey?: string; directory?: string | null },
 ): Promise<void> {
-  await waitForConnectionOrThrow()
-  const directory = resolveDirectoryForBlockingRequest("permission", sessionId, requestId)
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
+  const directory = options?.directory
+    || resolveDirectoryForBlockingRequest("permission", sessionId, requestId)
     || getSessionDirectory(sessionId)
     || dir()
+  const client = directory
+    ? opencodeClient.getScopedSdkClient(directory)
+    : getRequestReplyClient("permission", sessionId, requestId)
+  await waitForConnectionOrThrow(options?.expectedRuntimeKey)
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   try {
-    const result = await getRequestReplyClient("permission", sessionId, requestId).permission.reply({
+    const result = await client.permission.reply({
       requestID: requestId,
       reply: "reject",
       ...(directory ? { directory } : {}),
     })
+    if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
     if (assertSdkData(result, "permission.reply") !== true) {
       throw new Error("Permission dismissal failed")
     }
   } catch (error) {
+    if (isStaleRuntime(options?.expectedRuntimeKey)) throw error
     if (isPermissionRequestNotFoundError(error)) {
       removePermissionRequestFromChildStores(sessionId, requestId)
     }
@@ -1508,13 +1561,17 @@ export async function dismissPermission(
  * prompt arrives while the run is still active and is discarded by the runner's
  * `ensureRunning`.
  */
-export async function dismissOpenPermissionsForSession(sessionId: string): Promise<boolean> {
+export async function dismissOpenPermissionsForSession(
+  sessionId: string,
+  options?: { expectedRuntimeKey?: string },
+): Promise<boolean> {
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   if (!sessionId) return false
   const stores = _childStores
   if (!stores) return false
 
-  const toDismiss: Array<{ sessionId: string; requestId: string }> = []
-  for (const [, store] of stores.children) {
+  const toDismiss: Array<{ sessionId: string; requestId: string; directory: string }> = []
+  for (const [directory, store] of stores.children) {
     const state = store.getState()
     const scopedIds = computeSubtreeIds(state.session, sessionId)
     if (scopedIds.size === 0) continue
@@ -1523,7 +1580,7 @@ export async function dismissOpenPermissionsForSession(sessionId: string): Promi
       const requests = permissionsBySession[scopedId]
       if (!requests) continue
       for (const request of requests) {
-        toDismiss.push({ sessionId: scopedId, requestId: request.id })
+        toDismiss.push({ sessionId: scopedId, requestId: request.id, directory })
       }
     }
   }
@@ -1532,15 +1589,20 @@ export async function dismissOpenPermissionsForSession(sessionId: string): Promi
 
   // Optimistically clear the permissions from the local store so the prompt
   // disappears immediately, before the reject round-trip.
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   for (const { sessionId: scopedSessionId, requestId } of toDismiss) {
     removePermissionRequestFromChildStores(scopedSessionId, requestId)
   }
 
   await Promise.all(
-    toDismiss.map(async ({ sessionId: scopedSessionId, requestId }) => {
+    toDismiss.map(async ({ sessionId: scopedSessionId, requestId, directory }) => {
       try {
-        await dismissPermission(scopedSessionId, requestId)
+        await dismissPermission(scopedSessionId, requestId, {
+          expectedRuntimeKey: options?.expectedRuntimeKey,
+          directory,
+        })
       } catch (error) {
+        if (isStaleRuntime(options?.expectedRuntimeKey)) throw error
         if (isPermissionRequestNotFoundError(error)) return
         // Swallow: a failed dismissal must not block the send. The next
         // permission.asked / permission.replied event reconciles the store.
@@ -1589,20 +1651,29 @@ export async function respondToQuestion(
 export async function rejectQuestion(
   sessionId: string,
   requestId: string,
+  options?: { expectedRuntimeKey?: string; directory?: string | null },
 ): Promise<void> {
-  await waitForConnectionOrThrow()
-  const directory = resolveDirectoryForBlockingRequest("question", sessionId, requestId)
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
+  const directory = options?.directory
+    || resolveDirectoryForBlockingRequest("question", sessionId, requestId)
     || getSessionDirectory(sessionId)
     || dir()
+  const client = directory
+    ? opencodeClient.getScopedSdkClient(directory)
+    : getRequestReplyClient("question", sessionId, requestId)
+  await waitForConnectionOrThrow(options?.expectedRuntimeKey)
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   try {
-    const result = await getRequestReplyClient("question", sessionId, requestId).question.reject({
+    const result = await client.question.reject({
       requestID: requestId,
       ...(directory ? { directory } : {}),
     })
+    if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
     if (assertSdkData(result, "question.reject") !== true) {
       throw new Error("Question rejection failed")
     }
   } catch (error) {
+    if (isStaleRuntime(options?.expectedRuntimeKey)) throw error
     if (isQuestionRequestNotFoundError(error)) {
       removeQuestionRequestFromChildStores(sessionId, requestId)
     }
@@ -1633,13 +1704,17 @@ export async function rejectQuestion(
  * prompt arrives while the run is still active and is discarded by the runner's
  * `ensureRunning`.
  */
-export async function dismissOpenQuestionsForSession(sessionId: string): Promise<boolean> {
+export async function dismissOpenQuestionsForSession(
+  sessionId: string,
+  options?: { expectedRuntimeKey?: string },
+): Promise<boolean> {
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   if (!sessionId) return false
   const stores = _childStores
   if (!stores) return false
 
-  const toDismiss: Array<{ sessionId: string; requestId: string }> = []
-  for (const [, store] of stores.children) {
+  const toDismiss: Array<{ sessionId: string; requestId: string; directory: string }> = []
+  for (const [directory, store] of stores.children) {
     const state = store.getState()
     const scopedIds = computeSubtreeIds(state.session, sessionId)
     if (scopedIds.size === 0) continue
@@ -1648,7 +1723,7 @@ export async function dismissOpenQuestionsForSession(sessionId: string): Promise
       const requests = questionsBySession[scopedId]
       if (!requests) continue
       for (const request of requests) {
-        toDismiss.push({ sessionId: scopedId, requestId: request.id })
+        toDismiss.push({ sessionId: scopedId, requestId: request.id, directory })
       }
     }
   }
@@ -1657,15 +1732,20 @@ export async function dismissOpenQuestionsForSession(sessionId: string): Promise
 
   // Optimistically clear the questions from the local store so the prompt
   // disappears immediately, before the reject round-trip.
+  if (isStaleRuntime(options?.expectedRuntimeKey)) throw new Error("runtime changed")
   for (const { sessionId: scopedSessionId, requestId } of toDismiss) {
     removeQuestionRequestFromChildStores(scopedSessionId, requestId)
   }
 
   await Promise.all(
-    toDismiss.map(async ({ sessionId: scopedSessionId, requestId }) => {
+    toDismiss.map(async ({ sessionId: scopedSessionId, requestId, directory }) => {
       try {
-        await rejectQuestion(scopedSessionId, requestId)
+        await rejectQuestion(scopedSessionId, requestId, {
+          expectedRuntimeKey: options?.expectedRuntimeKey,
+          directory,
+        })
       } catch (error) {
+        if (isStaleRuntime(options?.expectedRuntimeKey)) throw error
         if (isQuestionRequestNotFoundError(error)) return
         // Swallow: a failed dismissal must not block the send. The next
         // question.asked / question.rejected event reconciles the store.
