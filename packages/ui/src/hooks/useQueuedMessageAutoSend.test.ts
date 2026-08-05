@@ -216,7 +216,11 @@ describe('buildQueuedAutoSendPayload', () => {
     ]);
 
     expect(payload).not.toBeNull();
-    await sendQueuedAutoSendPayload('session-original', '/repo', payload!, {
+    await sendQueuedAutoSendPayload({
+      runtimeKey: 'runtime-original',
+      sessionId: 'session-original',
+      directory: '/repo',
+    }, payload!, {
       providerID: 'provider-1',
       modelID: 'model-1',
       agent: 'agent-1',
@@ -234,7 +238,48 @@ describe('buildQueuedAutoSendPayload', () => {
       undefined,
       'variant-1',
       'normal',
-      { sessionId: 'session-original', directory: '/repo' },
+      {
+        sessionId: 'session-original',
+        directory: '/repo',
+        expectedRuntimeKey: 'runtime-original',
+      },
     ]);
+  });
+
+  test('preserves a prepared queue envelope without re-resolving it', async () => {
+    const attachment = {
+      id: 'context-file',
+      filename: 'context.txt',
+      mimeType: 'text/plain',
+      size: 7,
+      source: 'local' as const,
+      file: new File(['context'], 'context.txt', { type: 'text/plain' }),
+      dataUrl: 'data:text/plain;base64,Y29udGV4dA==',
+    };
+    const payload = buildQueuedAutoSendPayload([{
+      id: 'prepared-1',
+      content: 'already resolved',
+      createdAt: 1,
+      prepared: true,
+      agentMentionName: 'Builder',
+      additionalParts: [{ text: 'captured context', attachments: [attachment], synthetic: true }],
+    }]);
+
+    expect(payload?.primaryText).toBe('already resolved');
+    expect(payload?.agentMentionName).toBe('Builder');
+    expect(payload?.additionalParts?.[0]?.text).toBe('captured context');
+    expect(payload?.additionalParts?.[0]?.synthetic).toBe(true);
+
+    await sendQueuedAutoSendPayload({
+      runtimeKey: 'runtime-original',
+      sessionId: 'session-original',
+      directory: '/repo',
+    }, payload!, {
+      providerID: 'provider-1',
+      modelID: 'model-1',
+    });
+
+    expect(sendMessageCalls[0]?.[6]).toEqual(payload?.additionalParts);
+    expect(sendMessageCalls[0]?.[5]).toBe('Builder');
   });
 });

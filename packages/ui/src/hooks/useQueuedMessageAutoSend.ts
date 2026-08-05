@@ -82,14 +82,16 @@ export const buildQueuedAutoSendPayload = (queue: QueuedMessage[]) => {
     return null;
   }
 
-  const agents = useConfigStore.getState().getVisibleAgents();
-  const { sanitizedText, mention } = parseAgentMentions(queued.content, agents);
+  const resolved = queued.prepared
+    ? { sanitizedText: queued.content, mention: undefined }
+    : parseAgentMentions(queued.content, useConfigStore.getState().getVisibleAgents());
 
   return {
     queuedMessageId: queued.id,
-    primaryText: sanitizedText,
+    primaryText: resolved.sanitizedText,
     primaryAttachments: queued.attachments ?? [],
-    agentMentionName: mention?.name,
+    additionalParts: queued.additionalParts,
+    agentMentionName: queued.agentMentionName ?? resolved.mention?.name,
     sendConfig: queued.sendConfig,
   };
 };
@@ -103,8 +105,7 @@ type ResolvedQueuedSendConfig = {
 };
 
 export const sendQueuedAutoSendPayload = (
-  sessionId: string,
-  directory: string,
+  target: MessageQueueTarget,
   payload: QueuedAutoSendPayload,
   resolved: ResolvedQueuedSendConfig,
 ) => {
@@ -115,10 +116,14 @@ export const sendQueuedAutoSendPayload = (
     resolved.agent,
     payload.primaryAttachments,
     payload.agentMentionName,
-    undefined,
+    payload.additionalParts,
     resolved.variant,
     'normal',
-    { sessionId, directory },
+    {
+      sessionId: target.sessionId,
+      directory: target.directory,
+      expectedRuntimeKey: target.runtimeKey,
+    },
   );
 };
 
@@ -249,35 +254,35 @@ export function useQueuedMessageAutoSend(enabledOrOptions?: boolean | { enabled?
         return;
       }
 
+      const claimed = useMessageQueueStore.getState().claimMessages(target, [payload.queuedMessageId]);
+      const claimedPayload = buildQueuedAutoSendPayload(claimed);
+      if (!claimedPayload) return;
+
       inFlightSessionsRef.current.add(targetKey);
-      // The ref only guards this hook. Publish the dispatch to the store so the
-      // composer cannot merge the same item into a parallel send while this one
-      // is still awaiting the server.
-      useMessageQueueStore.getState().markSending(target, payload.queuedMessageId);
 
       try {
-        await sendQueuedAutoSendPayload(sessionId, target.directory, payload, {
+        await sendQueuedAutoSendPayload(target, claimedPayload, {
           providerID: resolved.providerID,
           modelID: resolved.modelID,
           agent: resolved.agent,
           variant: resolved.variant,
         });
-        useMessageQueueStore.getState().removeFromQueue(target, payload.queuedMessageId);
+        useMessageQueueStore.getState().removeFromQueue(target, claimedPayload.queuedMessageId);
         sendFailuresRef.current.delete(targetKey);
       } catch (error) {
         console.warn('[queue] queued auto-send failed:', error);
-        const priorFailures = failure?.messageId === payload.queuedMessageId ? failure.failures : 0;
+        const priorFailures = failure?.messageId === claimedPayload.queuedMessageId ? failure.failures : 0;
         const failures = priorFailures + 1;
         const nextAttemptAt = Date.now() + getQueuedAutoSendRetryDelayMs(failures);
         sendFailuresRef.current.set(targetKey, {
-          messageId: payload.queuedMessageId,
+          messageId: claimedPayload.queuedMessageId,
           failures,
           nextAttemptAt,
         });
         retryScheduler.schedule(nextAttemptAt);
       } finally {
         inFlightSessionsRef.current.delete(targetKey);
-        useMessageQueueStore.getState().clearSending(target, payload.queuedMessageId);
+        useMessageQueueStore.getState().clearSending(target, claimedPayload.queuedMessageId);
       }
     };
 
