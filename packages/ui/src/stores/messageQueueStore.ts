@@ -44,6 +44,10 @@ export interface QueuedMessage {
     id: string;
     content: string;
     attachments?: AttachedFile[];
+    additionalParts?: Array<{ text: string; attachments?: AttachedFile[]; synthetic?: boolean }>;
+    agentMentionName?: string;
+    /** New entries are fully resolved at queue time; missing means a legacy raw entry. */
+    prepared?: boolean;
     createdAt: number;
     /** Send config captured at queue time — used as-is when auto-sending */
     sendConfig?: {
@@ -110,6 +114,7 @@ interface MessageQueueActions {
     markSending: (target: MessageQueueTarget, messageId: string) => void;
     clearSending: (target: MessageQueueTarget, messageId: string) => void;
     getSendableQueue: (target: MessageQueueTarget) => QueuedMessage[];
+    claimMessages: (target: MessageQueueTarget, messageIds: readonly string[]) => QueuedMessage[];
     setFollowUpBehavior: (behavior: FollowUpBehavior) => void;
     getQueueForTarget: (target: MessageQueueTarget) => QueuedMessage[];
 }
@@ -152,6 +157,9 @@ export const useMessageQueueStore = create<MessageQueueStore>()(
                         id,
                         content: message.content,
                         attachments: message.attachments,
+                        additionalParts: message.additionalParts,
+                        agentMentionName: message.agentMentionName,
+                        prepared: message.prepared,
                         createdAt: Date.now(),
                         sendConfig: message.sendConfig,
                     };
@@ -303,6 +311,28 @@ export const useMessageQueueStore = create<MessageQueueStore>()(
                     const sending = state.sendingIds[key];
                     if (!sending || sending.length === 0) return queue;
                     return queue.filter((message) => !sending.includes(message.id));
+                },
+
+                claimMessages: (target, messageIds) => {
+                    if (messageIds.length === 0) return [];
+                    const key = getMessageQueueKey(target);
+                    const requested = new Set(messageIds);
+                    let claimed: QueuedMessage[] = [];
+                    set((state) => {
+                        const sending = state.sendingIds[key] ?? [];
+                        const sendingSet = new Set(sending);
+                        claimed = (state.queuedMessages[key] ?? []).filter((message) => (
+                            requested.has(message.id) && !sendingSet.has(message.id)
+                        ));
+                        if (claimed.length === 0) return state;
+                        return {
+                            sendingIds: {
+                                ...state.sendingIds,
+                                [key]: [...sending, ...claimed.map((message) => message.id)],
+                            },
+                        };
+                    });
+                    return claimed;
                 },
 
                 setFollowUpBehavior: (behavior) => {

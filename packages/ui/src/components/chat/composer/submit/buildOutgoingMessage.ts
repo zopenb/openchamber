@@ -35,6 +35,9 @@ export interface OutgoingMessage {
 export interface QueuedInput {
     content: string;
     attachments?: AttachedFile[];
+    additionalParts?: OutgoingPart[];
+    agentMentionName?: string;
+    prepared?: boolean;
 }
 
 export interface OutgoingMessageInput {
@@ -46,7 +49,7 @@ export interface OutgoingMessageInput {
     /** Inline review comments, appended to the user's last authored text. */
     inlineComments: readonly unknown[];
     /** Synthetic context produced elsewhere (conflict resolution, and such). */
-    syntheticTexts: readonly string[];
+    syntheticParts: readonly OutgoingPart[];
     linkedIssueContext: string | null;
     linkedPr: { instructions: string; context: string } | null;
 }
@@ -78,6 +81,7 @@ export function buildOutgoingMessage(
     let primaryAttachments: AttachedFile[] = [];
     let agentMentionName: string | undefined;
     const additionalParts: OutgoingPart[] = [];
+    let lastAuthoredAdditionalPart: OutgoingPart | null = null;
 
     const skillNames: string[] = [];
     const noteSkills = (text: string) => {
@@ -103,18 +107,26 @@ export function buildOutgoingMessage(
     // Queued messages come first, in the order they were queued: the oldest
     // becomes the primary message so the turn reads chronologically.
     input.queued.forEach((queued, index) => {
-        const resolved = resolve(queued.content);
-        const attachments = [
-            ...deps.sanitizeAttachments(queued.attachments),
-            ...resolved.attachments,
-        ];
+        const resolved = queued.prepared
+            ? { text: queued.content, attachments: [] }
+            : resolve(queued.content);
+        noteAgent(queued.agentMentionName);
+        const attachments = [...deps.sanitizeAttachments(queued.attachments), ...resolved.attachments];
 
         if (index === 0) {
             primaryText = resolved.text;
             primaryAttachments = attachments;
-            return;
+        } else {
+            const authoredPart = { text: resolved.text, attachments };
+            additionalParts.push(authoredPart);
+            lastAuthoredAdditionalPart = authoredPart;
         }
-        additionalParts.push({ text: resolved.text, attachments });
+        for (const part of queued.additionalParts ?? []) {
+            additionalParts.push({
+                ...part,
+                attachments: deps.sanitizeAttachments(part.attachments),
+            });
+        }
     });
 
     // The composer's own text follows, becoming primary only when nothing was
@@ -129,27 +141,31 @@ export function buildOutgoingMessage(
         if (input.queued.length === 0) {
             primaryText = resolved.text;
             primaryAttachments = attachments;
+            lastAuthoredAdditionalPart = null;
         } else {
-            additionalParts.push({ text: resolved.text, attachments });
+            const authoredPart = { text: resolved.text, attachments };
+            additionalParts.push(authoredPart);
+            lastAuthoredAdditionalPart = authoredPart;
         }
     }
 
     // Inline comments attach to the last thing the user authored, so they read
     // as a continuation of it rather than as a separate turn.
     if (input.inlineComments.length > 0) {
-        const lastAuthored = input.queued.length > 0 && additionalParts.length > 0
-            ? additionalParts[additionalParts.length - 1]
-            : null;
-        if (lastAuthored) {
-            lastAuthored.text = deps.appendComments(lastAuthored.text, input.inlineComments);
+        if (lastAuthoredAdditionalPart) {
+            lastAuthoredAdditionalPart.text = deps.appendComments(lastAuthoredAdditionalPart.text, input.inlineComments);
         } else {
             primaryText = deps.appendComments(primaryText, input.inlineComments);
         }
     }
 
     // Everything below is context for the model, never user-visible content.
-    for (const text of input.syntheticTexts) {
-        additionalParts.push({ text, synthetic: true });
+    for (const part of input.syntheticParts) {
+        additionalParts.push({
+            ...part,
+            attachments: deps.sanitizeAttachments(part.attachments),
+            synthetic: part.synthetic ?? true,
+        });
     }
 
     if (input.linkedIssueContext) {

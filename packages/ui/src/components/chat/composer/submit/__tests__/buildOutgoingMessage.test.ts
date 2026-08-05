@@ -36,7 +36,7 @@ const input = (overrides: Partial<OutgoingMessageInput> = {}): OutgoingMessageIn
     composerText: null,
     composerAttachments: [],
     inlineComments: [],
-    syntheticTexts: [],
+    syntheticParts: [],
     linkedIssueContext: null,
     linkedPr: null,
     ...overrides,
@@ -100,6 +100,22 @@ describe('queued messages', () => {
         }), deps());
         expect(result.primaryAttachments.map((a) => a.id)).toEqual(['one']);
         expect(result.additionalParts[0].attachments?.map((a) => a.id)).toEqual(['two']);
+    });
+
+    test('prepared queue entries preserve their captured routing and context', () => {
+        const result = buildOutgoingMessage(input({
+            queued: [{
+                content: '@agent:old already resolved',
+                attachments: [attachment('one')],
+                additionalParts: [{ text: 'captured context', synthetic: true }],
+                agentMentionName: 'captured-agent',
+                prepared: true,
+            }],
+        }), deps());
+
+        expect(result.primaryText).toBe('@agent:old already resolved');
+        expect(result.agentMentionName).toBe('captured-agent');
+        expect(result.additionalParts).toEqual([{ text: 'captured context', synthetic: true, attachments: [] }]);
     });
 });
 
@@ -185,11 +201,24 @@ describe('synthetic context', () => {
     test('synthetic texts precede the linked references', () => {
         const result = buildOutgoingMessage(input({
             composerText: 'x',
-            syntheticTexts: ['conflict note'],
+            syntheticParts: [{ text: 'conflict note', synthetic: true }],
             linkedIssueContext: 'issue body',
         }), deps());
         expect(result.additionalParts.map((p) => p.text))
             .toEqual(['conflict note', 'issue body']);
+    });
+
+    test('synthetic context keeps its attachments', () => {
+        const result = buildOutgoingMessage(input({
+            composerText: 'resolve this',
+            syntheticParts: [{ text: 'conflict note', attachments: [attachment('context')] }],
+        }), deps());
+
+        expect(result.additionalParts[0]).toEqual({
+            text: 'conflict note',
+            attachments: [attachment('context')],
+            synthetic: true,
+        });
     });
 
     test('skills named inline are collected into a trailing instruction', () => {
@@ -229,7 +258,7 @@ describe('full assembly order', () => {
         const result = buildOutgoingMessage(input({
             queued: [{ content: 'q1' }, { content: 'q2' }],
             composerText: 'typed /deploy',
-            syntheticTexts: ['synthetic'],
+            syntheticParts: [{ text: 'synthetic', synthetic: true }],
             linkedIssueContext: 'issue',
             linkedPr: { instructions: 'pr-how', context: 'pr-diff' },
         }), deps());
