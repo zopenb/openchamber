@@ -114,10 +114,13 @@ export type InputState = {
   requestPresetSubmit: (text: string, type: "command" | "skill") => void
   consumePendingPresetSubmit: () => { text: string; type: "command" | "skill" } | null
   setPendingSyntheticParts: (parts: SyntheticContextPart[] | null) => void
-  consumePendingSyntheticParts: () => SyntheticContextPart[] | null
+  consumePendingSyntheticParts: (expected?: SyntheticContextPart[] | null) => SyntheticContextPart[] | null
+  restorePendingSyntheticParts: (parts: readonly SyntheticContextPart[]) => void
   addAttachedFile: (file: File) => Promise<boolean>
   removeAttachedFile: (id: string) => void
   setAttachedFiles: (files: AttachedFile[]) => void
+  removeAttachedFiles: (ids: readonly string[]) => void
+  restoreAttachedFiles: (files: readonly AttachedFile[]) => void
   clearAttachedFiles: () => void
   addVSCodeFileAttachment: (path: string, name: string, fileSize: number | null) => void
   addVSCodeSelectionAttachment: (path: string, file: File) => Promise<void>
@@ -155,12 +158,19 @@ export const useInputStore = create<InputState>()((set, get) => ({
 
   setPendingSyntheticParts: (parts) => set({ pendingSyntheticParts: parts }),
 
-  consumePendingSyntheticParts: () => {
+  consumePendingSyntheticParts: (expected) => {
     const { pendingSyntheticParts } = get()
+    if (expected !== undefined && pendingSyntheticParts !== expected) return null
     if (pendingSyntheticParts !== null) {
       set({ pendingSyntheticParts: null })
     }
     return pendingSyntheticParts
+  },
+
+  restorePendingSyntheticParts: (parts) => {
+    if (parts.length === 0) return
+    const current = get().pendingSyntheticParts
+    set({ pendingSyntheticParts: current ? [...parts, ...current] : [...parts] })
   },
 
   addAttachedFile: async (file: File) => {
@@ -207,6 +217,24 @@ export const useInputStore = create<InputState>()((set, get) => ({
   setAttachedFiles: (files) => {
     attachmentReadGeneration += 1
     set({ attachedFiles: files })
+  },
+
+  removeAttachedFiles: (ids) => {
+    if (ids.length === 0) return
+    const selected = new Set(ids)
+    const current = get().attachedFiles
+    const attachedFiles = current.filter((file) => !selected.has(file.id))
+    if (attachedFiles.length === current.length) return
+    set({ attachedFiles })
+  },
+
+  restoreAttachedFiles: (files) => {
+    if (files.length === 0) return
+    const current = get().attachedFiles
+    const currentIds = new Set(current.map((file) => file.id))
+    const restored = files.filter((file) => !currentIds.has(file.id))
+    if (restored.length === 0) return
+    set({ attachedFiles: [...restored, ...current] })
   },
 
   clearAttachedFiles: () => {
