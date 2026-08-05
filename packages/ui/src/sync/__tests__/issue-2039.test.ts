@@ -2,9 +2,39 @@ import { beforeEach, describe, expect, mock, test } from "bun:test"
 import { togglePermissionAutoAccept } from "../../components/chat/permissionAutoAccept"
 
 const storage = new Map<string, string>()
-const createSessionCalls: Array<{ title?: string; directory: string | null; parentID: string | null; metadata?: unknown }> = []
+const createSessionCalls: Array<{
+  title?: string
+  directory: string | null
+  parentID: string | null
+  metadata?: unknown
+  options?: {
+    activateSession?: boolean
+    expectedRuntimeKey?: string
+    reconcileSession?: boolean
+  }
+}> = []
 const permissionAutoAcceptCalls: Array<[string, boolean]> = []
+const optimisticSendCalls: Array<{ sessionId: string; directory?: string | null }> = []
+const reconcileCreatedSessionCalls: string[] = []
+let activeRuntimeKey = "test-runtime"
 let createdSessionDirectory: string | undefined
+let creationGate: Promise<void> | null = null
+let creationStarted: Promise<void> | null = null
+let signalCreationStarted: (() => void) | null = null
+let releaseCreation: (() => void) | null = null
+
+const pauseSessionCreation = (): { started: Promise<void>; release: () => void } => {
+  creationStarted = new Promise<void>((resolve) => {
+    signalCreationStarted = resolve
+  })
+  creationGate = new Promise<void>((resolve) => {
+    releaseCreation = resolve
+  })
+  return {
+    started: creationStarted,
+    release: () => releaseCreation?.(),
+  }
+}
 
 const getMockCalls = (fn: unknown): unknown[][] => ((fn as { mock?: { calls: unknown[][] } }).mock?.calls ?? [])
 
@@ -98,6 +128,31 @@ mock.module("@/stores/useConfigStore", () => ({
   },
 }))
 
+mock.module("@/stores/useUIStore", () => ({
+  useUIStore: {
+    getState: () => ({
+      sessionGoalDefaultBudgetEnabled: false,
+      sessionGoalDefaultBudget: 0,
+    }),
+  },
+}))
+
+mock.module("@/stores/useSessionGoalArmStore", () => ({
+  useSessionGoalArmStore: {
+    getState: () => ({
+      consume: () => ({ armed: false, objectiveOverride: null }),
+    }),
+  },
+}))
+
+mock.module("@/lib/sessionGoalActions", () => ({
+  setSessionGoal: mock(async () => undefined),
+}))
+
+mock.module("@/lib/runtime-fetch", () => ({
+  runtimeFetch: mock(async () => new Response()),
+}))
+
 mock.module("@/stores/useProjectsStore", () => ({
   useProjectsStore: {
     getState: () => ({
@@ -176,7 +231,7 @@ mock.module("../selection-store", () => ({
 
 mock.module("@/lib/runtime-switch", () => ({
   getRuntimeApiBaseUrl: () => "",
-  getRuntimeKey: () => "test-runtime",
+  getRuntimeKey: () => activeRuntimeKey,
   initializeRuntimeEndpoint: () => undefined,
   subscribeRuntimeEndpointChanged: () => () => undefined,
   switchRuntimeEndpoint: () => undefined,
@@ -218,6 +273,7 @@ mock.module("../viewport-store", () => ({
   useViewportStore: {
     getState: () => ({
       updateViewportAnchor: mock(() => undefined),
+      sessionMemoryState: new Map(),
     }),
     setState: () => undefined,
   },
@@ -243,18 +299,38 @@ mock.module("../sync-refs", () => ({
 }))
 
 mock.module("../session-actions", () => ({
-  createSession: mock(async (title: string | undefined, directory: string | null, parentID: string | null, metadata?: unknown) => {
-    createSessionCalls.push({ title, directory, parentID, metadata })
+  createSession: mock(async (
+    title: string | undefined,
+    directory: string | null,
+    parentID: string | null,
+    metadata?: unknown,
+    options?: {
+      activateSession?: boolean
+      expectedRuntimeKey?: string
+      reconcileSession?: boolean
+    },
+  ) => {
+    createSessionCalls.push({ title, directory, parentID, metadata, options })
+    signalCreationStarted?.()
+    await creationGate
     return { id: "ses_issue_2039", directory: createdSessionDirectory ?? directory }
+  }),
+  reconcileCreatedSession: mock((session: { id: string }) => {
+    reconcileCreatedSessionCalls.push(session.id)
+    return true
   }),
   deleteSession: mock(async () => true),
   deleteSessions: mock(async () => ({ deletedIds: [], failedIds: [] })),
   archiveSession: mock(async () => true),
   archiveSessions: mock(async () => ({ archivedIds: [], failedIds: [] })),
+  unarchiveSession: mock(async () => true),
+  unarchiveSessions: mock(async () => ({ restoredIds: [], failedIds: [] })),
   updateSessionTitle: mock(async () => undefined),
   shareSession: mock(async () => undefined),
   unshareSession: mock(async () => undefined),
-  optimisticSend: mock(async () => undefined),
+  optimisticSend: mock(async (input: { sessionId: string; directory?: string | null }) => {
+    optimisticSendCalls.push({ sessionId: input.sessionId, directory: input.directory })
+  }),
   refetchSessionMessages: mock(async () => undefined),
   revertToMessage: mock(async () => undefined),
   unrevertSession: mock(async () => undefined),
@@ -319,7 +395,14 @@ describe("issue 2039 draft auto-accept", () => {
     storage.clear()
     createSessionCalls.length = 0
     permissionAutoAcceptCalls.length = 0
+    optimisticSendCalls.length = 0
+    reconcileCreatedSessionCalls.length = 0
+    activeRuntimeKey = "test-runtime"
     createdSessionDirectory = undefined
+    creationGate = null
+    creationStarted = null
+    signalCreationStarted = null
+    releaseCreation = null
 
     useSessionUIStore.setState({
       currentSessionId: null,
@@ -349,6 +432,11 @@ describe("issue 2039 draft auto-accept", () => {
 
     expect(result?.sessionId).toBe("ses_issue_2039")
     expect(createSessionCalls).toHaveLength(1)
+    expect(createSessionCalls[0]?.options).toEqual({
+      activateSession: false,
+      expectedRuntimeKey: "test-runtime",
+      reconcileSession: false,
+    })
     expect(permissionAutoAcceptCalls).toEqual([["ses_issue_2039", true]])
     expect(useSessionUIStore.getState().currentSessionId).toBe("ses_issue_2039")
   })
@@ -410,5 +498,118 @@ describe("issue 2039 draft auto-accept", () => {
     })
 
     expect(useSessionUIStore.getState().getDirectoryForSession(sessionId)).toBe("/canonical/worktree")
+  })
+
+  test("keeps a captured draft send on its new canonical session after selection changes", async () => {
+    createdSessionDirectory = "/canonical/alpha"
+    useSessionUIStore.getState().openNewSessionDraft({ directoryOverride: "/requested/alpha" })
+    const capturedDraft = useSessionUIStore.getState().newSessionDraft
+    const gate = pauseSessionCreation()
+
+    const send = useSessionUIStore.getState().sendMessage(
+      "draft message",
+      "provider",
+      "model",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { draftSnapshot: capturedDraft },
+    )
+    await gate.started
+    useSessionUIStore.getState().setCurrentSession("existing-session", "/projects/beta")
+    gate.release()
+    await send
+
+    expect(optimisticSendCalls).toEqual([
+      { sessionId: "ses_issue_2039", directory: "/canonical/alpha" },
+    ])
+    expect(useSessionUIStore.getState().currentSessionId).toBe("existing-session")
+    expect(useSessionUIStore.getState().currentSessionDirectory).toBe("/projects/beta")
+  })
+
+  test("does not close or activate over a newer draft when an older draft finishes", async () => {
+    useSessionUIStore.getState().openNewSessionDraft({ directoryOverride: "/projects/alpha" })
+    const capturedDraft = useSessionUIStore.getState().newSessionDraft
+    const gate = pauseSessionCreation()
+
+    const materialize = materializeOpenDraftSession({
+      providerID: "provider",
+      modelID: "model",
+    }, capturedDraft)
+    await gate.started
+    useSessionUIStore.getState().openNewSessionDraft({ directoryOverride: "/projects/beta" })
+    const newerDraft = useSessionUIStore.getState().newSessionDraft
+    gate.release()
+    await materialize
+
+    expect(useSessionUIStore.getState().currentSessionId).toBeNull()
+    expect(useSessionUIStore.getState().newSessionDraft.open).toBe(true)
+    expect(useSessionUIStore.getState().newSessionDraft.directoryOverride).toBe("/projects/beta")
+    expect(useSessionUIStore.getState().newSessionDraft.draftToken).toBe(newerDraft.draftToken)
+    expect(useSessionUIStore.getState().newSessionDraft.draftToken).not.toBe(capturedDraft.draftToken)
+  })
+
+  test("creates a captured draft session only once across concurrent materialization", async () => {
+    useSessionUIStore.getState().openNewSessionDraft({ directoryOverride: "/projects/alpha" })
+    const capturedDraft = useSessionUIStore.getState().newSessionDraft
+    const gate = pauseSessionCreation()
+
+    const first = materializeOpenDraftSession({
+      providerID: "provider",
+      modelID: "model",
+    }, capturedDraft)
+    await gate.started
+    const second = materializeOpenDraftSession({
+      providerID: "provider",
+      modelID: "model",
+    }, capturedDraft)
+    gate.release()
+
+    const [firstResult, secondResult] = await Promise.all([first, second])
+
+    expect(firstResult?.sessionId).toBe("ses_issue_2039")
+    expect(secondResult?.sessionId).toBe("ses_issue_2039")
+    expect(createSessionCalls).toHaveLength(1)
+    expect(reconcileCreatedSessionCalls).toEqual(["ses_issue_2039"])
+  })
+
+  test("reconciles a cached materialization after returning to its runtime", async () => {
+    activeRuntimeKey = "runtime-a"
+    useSessionUIStore.getState().openNewSessionDraft({ directoryOverride: "/projects/alpha" })
+    const capturedDraft = useSessionUIStore.getState().newSessionDraft
+    const gate = pauseSessionCreation()
+
+    const materialize = materializeOpenDraftSession({
+      providerID: "provider",
+      modelID: "model",
+    }, capturedDraft, "runtime-a")
+    await gate.started
+
+    useSessionUIStore.getState().prepareForRuntimeSwitch()
+    activeRuntimeKey = "runtime-b"
+    useSessionUIStore.getState().restoreForRuntimeSwitch()
+    gate.release()
+    const staleResult = await materialize
+
+    expect(staleResult?.sessionId).toBe("ses_issue_2039")
+    expect(createSessionCalls).toHaveLength(1)
+    expect(reconcileCreatedSessionCalls).toHaveLength(0)
+    expect(useSessionUIStore.getState().currentSessionId).toBeNull()
+
+    useSessionUIStore.getState().prepareForRuntimeSwitch()
+    activeRuntimeKey = "runtime-a"
+    useSessionUIStore.getState().restoreForRuntimeSwitch()
+    const reconciledResult = await materializeOpenDraftSession({
+      providerID: "provider",
+      modelID: "model",
+    }, capturedDraft, "runtime-a")
+
+    expect(reconciledResult).toBe(staleResult)
+    expect(createSessionCalls).toHaveLength(1)
+    expect(reconcileCreatedSessionCalls).toEqual(["ses_issue_2039"])
+    expect(useSessionUIStore.getState().currentSessionId).toBe("ses_issue_2039")
   })
 })

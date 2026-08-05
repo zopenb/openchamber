@@ -52,6 +52,7 @@ import { markSessionViewed } from "./notification-store"
 import { setActiveSession } from "./sync-context"
 import {
   createSession as createSessionAction,
+  reconcileCreatedSession,
   deleteSession as deleteSessionAction,
   deleteSessions as deleteSessionsAction,
   archiveSession as archiveSessionAction,
@@ -134,7 +135,11 @@ export function routeMessage(params: {
   files?: Array<{ type: "file"; mime: string; url: string; filename: string }>
   additionalParts?: Array<{ text: string; synthetic?: boolean; files?: Array<{ type: "file"; mime: string; url: string; filename: string }> }>
   delivery?: 'steer'
+  expectedRuntimeKey?: string
 }): Promise<void> {
+  if (params.expectedRuntimeKey !== undefined && getRuntimeKey() !== params.expectedRuntimeKey) {
+    return Promise.reject(new Error("runtime changed"))
+  }
   const requestDirectory = params.directory ?? undefined
   if (params.inputMode === "shell") {
     return opencodeClient.shellSession({
@@ -173,6 +178,7 @@ export function routeMessage(params: {
         agent: params.agent,
         directory: requestDirectory,
         files: params.files,
+        expectedRuntimeKey: params.expectedRuntimeKey,
         send: (messageID) => opencodeClient.sendCommand({
           id: params.sessionId,
           providerID: params.providerID,
@@ -198,6 +204,7 @@ export function routeMessage(params: {
     agent: params.agent,
     directory: requestDirectory,
     files: params.files,
+    expectedRuntimeKey: params.expectedRuntimeKey,
     send: (messageID) => opencodeClient.sendMessage({
       id: params.sessionId,
       providerID: params.providerID,
@@ -217,8 +224,11 @@ export function routeMessage(params: {
 
 type SendMessageOptions = {
   sessionId?: string
-  directory?: string
+  directory?: string | null
   delivery?: 'steer'
+  draftSnapshot?: NewSessionDraftState
+  expectedRuntimeKey?: string
+  onSessionMaterialized?: (sessionId: string, directory: string | null) => void
 }
 
 type AssistantMessageSessionExecution = {
@@ -245,6 +255,7 @@ export type { SessionMemoryState } from "./viewport-store"
 
 export type NewSessionDraftState = {
   open: boolean
+  draftToken?: symbol
   selectedProjectId?: string | null
   directoryOverride: string | null
   permissionAutoAcceptEnabled?: boolean
@@ -431,6 +442,11 @@ const getAuthoritativeSessionDirectory = (sessionId: string): string | null => {
   const target = getAllSyncSessions().find((s) => s.id === sessionId)
   const recordDirectory = target ? resolveDirectoryKey(target) : null
   if (recordDirectory) return normalizePath(recordDirectory)
+  const globalState = useGlobalSessionsStore.getState()
+  const globalSession = globalState.activeSessions.find((session) => session.id === sessionId)
+    ?? globalState.archivedSessions.find((session) => session.id === sessionId)
+  const globalDirectory = globalSession ? resolveGlobalSessionDirectory(globalSession) : null
+  if (globalDirectory) return normalizePath(globalDirectory)
   const owningDirectory = getSyncSessionDirectory(sessionId)
   return owningDirectory ? normalizePath(owningDirectory) : null
 }
@@ -537,6 +553,8 @@ const DEFAULT_DRAFT: NewSessionDraftState = {
   parentID: null,
 }
 
+const createDraftToken = (): symbol => Symbol("new-session-draft")
+
 const activeSessionByRuntime = new Map<string, string | null>()
 type RuntimeSessionMemory = {
   sessionId: string | null
@@ -554,6 +572,13 @@ const runtimeMemoryKey = (value?: string | null): string => {
 
 const cloneDraft = (draft: NewSessionDraftState): NewSessionDraftState => ({ ...draft })
 
+const isCurrentLogicalDraft = (draft: NewSessionDraftState): boolean => {
+  const { currentSessionId, newSessionDraft } = useSessionUIStore.getState()
+  if (!draft.open || !newSessionDraft.open || currentSessionId !== null) return false
+  return newSessionDraft === draft
+    || (draft.draftToken !== undefined && newSessionDraft.draftToken === draft.draftToken)
+}
+
 const writeRuntimeSessionMemory = (key: string, patch: Partial<RuntimeSessionMemory>): void => {
   const current = runtimeSessionMemory.get(key)
   runtimeSessionMemory.set(key, {
@@ -567,10 +592,34 @@ const writeRuntimeSessionMemory = (key: string, patch: Partial<RuntimeSessionMem
 }
 
 type MaterializedDraftSession = {
+  session: Session
   sessionId: string
   directory: string | null
   agent?: string
   syntheticParts?: SyntheticContextPart[]
+  draft: NewSessionDraftState
+  selection: {
+    providerID: string
+    modelID: string
+    variant?: string
+  }
+  reconciled: boolean
+}
+
+const MAX_MATERIALIZED_DRAFTS = 50
+const materializedDrafts = new Map<symbol, { runtimeKey: string; promise: Promise<MaterializedDraftSession | null> }>()
+
+const rememberMaterializedDraft = (
+  draftToken: symbol,
+  runtimeKey: string,
+  promise: Promise<MaterializedDraftSession | null>,
+): void => {
+  materializedDrafts.set(draftToken, { runtimeKey, promise })
+  while (materializedDrafts.size > MAX_MATERIALIZED_DRAFTS) {
+    const oldest = materializedDrafts.keys().next().value
+    if (oldest === undefined) break
+    materializedDrafts.delete(oldest)
+  }
 }
 
 const resolveProjectRefForWorktreeDirectory = (directory: string | null, projectId?: string | null): { id: string; path: string } | null => {
@@ -591,16 +640,20 @@ const waitForWorktreeBootstrapIfConfigured = async (directory: string | null, pr
   }
 }
 
-export async function materializeOpenDraftSession(selection: {
-  providerID: string
-  modelID: string
-  agent?: string
-  variant?: string
-}): Promise<MaterializedDraftSession | null> {
+async function materializeDraftSession(
+  selection: {
+    providerID: string
+    modelID: string
+    agent?: string
+    variant?: string
+  },
+  draft: NewSessionDraftState,
+  expectedRuntimeKey: string,
+): Promise<MaterializedDraftSession | null> {
+  if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
   const store = useSessionUIStore.getState()
-  const draft = store.newSessionDraft
   if (!draft?.open) return null
-  const draftPermissionAutoAcceptEnabled = draft.permissionAutoAcceptEnabled === true
+  const configState = useConfigStore.getState()
 
   const trimmedAgent = typeof selection.agent === "string" && selection.agent.trim().length > 0
     ? selection.agent.trim()
@@ -610,12 +663,20 @@ export async function materializeOpenDraftSession(selection: {
 
   if (draft.pendingWorktreeRequestId) {
     draftDirectoryOverride = await waitForPendingDraftWorktreeRequest(draft.pendingWorktreeRequestId)
+    if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
     store.resolvePendingDraftWorktreeTarget(draft.pendingWorktreeRequestId, draftDirectoryOverride)
   }
 
   await waitForWorktreeBootstrapIfConfigured(draftDirectoryOverride, draftProjectId)
+  if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
 
-  const created = await store.createSession(draft.title, draftDirectoryOverride, draft.parentID ?? null)
+  const created = await createSessionAction(
+    draft.title,
+    draftDirectoryOverride,
+    draft.parentID ?? null,
+    undefined,
+    { activateSession: false, expectedRuntimeKey, reconcileSession: false },
+  )
   if (!created?.id) throw new Error("Failed to create session")
 
   // The server response is authoritative. It may canonicalize a requested
@@ -624,45 +685,122 @@ export async function materializeOpenDraftSession(selection: {
   // directory scope than the session that was just created.
   const createdDirectory = normalizePath(created.directory ?? draftDirectoryOverride ?? null)
 
-  persistDraftTarget({
-    projectId: draftProjectId,
-    directory: createdDirectory,
-  })
-
   const draftSyntheticParts = draft.syntheticParts
-  const configState = useConfigStore.getState()
-  void activateConfigForDirectory(createdDirectory).catch((error) => {
-    console.warn("Failed to activate directory after creating session:", error)
-  })
-
   const effectiveDraftAgent = trimmedAgent ?? configState.currentAgentName
 
-  useSelectionStore.getState().saveSessionModelSelection(created.id, selection.providerID, selection.modelID)
-
-  if (effectiveDraftAgent) {
-    useSelectionStore.getState().saveSessionAgentSelection(created.id, effectiveDraftAgent)
-    useSelectionStore.getState().saveAgentModelForSession(created.id, effectiveDraftAgent, selection.providerID, selection.modelID)
-    useSelectionStore.getState().saveAgentModelVariantForSession(created.id, effectiveDraftAgent, selection.providerID, selection.modelID, selection.variant)
-  }
-
-  store.initializeNewOpenChamberSession(created.id, configState.agents ?? [])
-
-  store.setCurrentSession(created.id, createdDirectory)
-
-  if (draftPermissionAutoAcceptEnabled) {
-    void import("@/stores/permissionStore")
-      .then(({ usePermissionStore }) => usePermissionStore.getState().setSessionAutoAccept(created.id, true))
-      .catch((error) => {
-        console.warn("Failed to apply draft permission auto-accept to new session:", error)
-      })
-  }
-
   return {
+    session: created,
     sessionId: created.id,
     directory: createdDirectory,
     agent: effectiveDraftAgent,
     syntheticParts: draftSyntheticParts,
+    draft,
+    selection: {
+      providerID: selection.providerID,
+      modelID: selection.modelID,
+      variant: selection.variant,
+    },
+    reconciled: false,
   }
+}
+
+function reconcileMaterializedDraftSession(
+  materialized: MaterializedDraftSession,
+  expectedRuntimeKey: string,
+): void {
+  if (materialized.reconciled || getRuntimeKey() !== expectedRuntimeKey) return
+
+  const { draft, selection, session, sessionId, directory, agent } = materialized
+  if (!reconcileCreatedSession(session, { activateSession: false, expectedRuntimeKey })) return
+
+  if (draft.targetFolderId) {
+    const scopeKey = draft.bootstrapPendingDirectory
+      ?? draft.directoryOverride
+      ?? useSessionUIStore.getState().lastLoadedDirectory
+      ?? directory
+    if (scopeKey) {
+      useSessionFoldersStore.getState().addSessionToFolder(scopeKey, draft.targetFolderId, sessionId)
+    }
+  }
+
+  if (isCurrentLogicalDraft(draft)) {
+    persistDraftTarget({ projectId: draft.selectedProjectId ?? null, directory })
+  }
+
+  useSelectionStore.getState().saveSessionModelSelection(sessionId, selection.providerID, selection.modelID)
+  if (agent) {
+    useSelectionStore.getState().saveSessionAgentSelection(sessionId, agent)
+    useSelectionStore.getState().saveAgentModelForSession(sessionId, agent, selection.providerID, selection.modelID)
+    useSelectionStore.getState().saveAgentModelVariantForSession(
+      sessionId,
+      agent,
+      selection.providerID,
+      selection.modelID,
+      selection.variant,
+    )
+  }
+
+  const store = useSessionUIStore.getState()
+  store.initializeNewOpenChamberSession(sessionId, useConfigStore.getState().agents ?? [])
+  if (isCurrentLogicalDraft(draft)) {
+    store.closeNewSessionDraft()
+    store.setCurrentSession(sessionId, directory)
+  }
+
+  materialized.reconciled = true
+
+  if (draft.permissionAutoAcceptEnabled === true) {
+    void import("@/stores/permissionStore")
+      .then(({ usePermissionStore }) => {
+        if (getRuntimeKey() !== expectedRuntimeKey) return
+        return usePermissionStore.getState().setSessionAutoAccept(sessionId, true)
+      })
+      .catch((error) => {
+        console.warn("Failed to apply draft permission auto-accept to new session:", error)
+      })
+  }
+}
+
+export function materializeOpenDraftSession(
+  selection: {
+    providerID: string
+    modelID: string
+    agent?: string
+    variant?: string
+  },
+  draftOverride?: NewSessionDraftState,
+  expectedRuntimeKey: string = getRuntimeKey(),
+): Promise<MaterializedDraftSession | null> {
+  const draft = draftOverride ?? useSessionUIStore.getState().newSessionDraft
+  if (!draft?.open) return Promise.resolve(null)
+
+  const draftToken = draft.draftToken
+  const existing = draftToken ? materializedDrafts.get(draftToken) : undefined
+  if (existing?.runtimeKey === expectedRuntimeKey) {
+    return existing.promise.then((materialized) => {
+      if (materialized) reconcileMaterializedDraftSession(materialized, expectedRuntimeKey)
+      return materialized
+    })
+  }
+
+  const promise = materializeDraftSession(selection, draft, expectedRuntimeKey)
+  if (!draftToken) {
+    return promise.then((materialized) => {
+      if (materialized) reconcileMaterializedDraftSession(materialized, expectedRuntimeKey)
+      return materialized
+    })
+  }
+
+  const retryablePromise = promise.catch((error) => {
+    const current = materializedDrafts.get(draftToken)
+    if (current?.promise === retryablePromise) materializedDrafts.delete(draftToken)
+    throw error
+  })
+  rememberMaterializedDraft(draftToken, expectedRuntimeKey, retryablePromise)
+  return retryablePromise.then((materialized) => {
+    if (materialized) reconcileMaterializedDraftSession(materialized, expectedRuntimeKey)
+    return materialized
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +1042,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
 
     const nextDraft: NewSessionDraftState = {
       open: true,
+      draftToken: createDraftToken(),
       selectedProjectId: selectedProject?.id ?? null,
       directoryOverride: directory,
       permissionAutoAcceptEnabled: options?.permissionAutoAcceptEnabled === true,
@@ -916,6 +1055,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
       syntheticParts: options?.syntheticParts,
       targetFolderId: options?.targetFolderId,
     }
+    const capturedDraft = nextDraft
 
     set({
       newSessionDraft: {
@@ -944,6 +1084,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
     // (a fresh draft must start from defaults, not inherit the previous session's selection).
     const configDirectory = normalizePath(selectedProject?.path ?? null) ?? directory
     void activateConfigForDirectory(configDirectory).then(() => {
+      if (!isCurrentLogicalDraft(capturedDraft)) return
       useConfigStore.getState().applyDefaultModelAgentSelection({
         projectDefaultModel: selectedProject?.defaultModel,
       })
@@ -961,6 +1102,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
     const currentDraft = get().newSessionDraft
     if (
       !currentDraft.open
+      && currentDraft.draftToken === undefined
       && currentDraft.selectedProjectId == null
       && currentDraft.directoryOverride == null
       && currentDraft.pendingWorktreeRequestId == null
@@ -1198,6 +1340,9 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
     inputMode?: "normal" | "shell",
     options?: SendMessageOptions,
   ) => {
+    const expectedRuntimeKey = options?.expectedRuntimeKey ?? getRuntimeKey()
+    if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
+
     // Clear non-Git changed-files bar on new user message for current session
     const sid = options?.sessionId ?? get().currentSessionId;
     if (sid) {
@@ -1206,7 +1351,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
       set({ pendingChangesBarDismissed: map });
     }
 
-    const draft = get().newSessionDraft
+    const draft = options?.draftSnapshot ?? get().newSessionDraft
     const trimmedAgent = typeof agent === "string" && agent.trim().length > 0 ? agent.trim() : undefined
 
     const goalArm = inputMode !== "shell" && content.trim().length > 0
@@ -1252,20 +1397,28 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
       try {
         await setSessionGoal(goalSessionId, goalDirectory ?? undefined, { objective, tokenBudget }, null)
       } catch (error) {
-        useSessionGoalArmStore.getState().setArmed(true, goalArm.objectiveOverride)
+        if (getRuntimeKey() === expectedRuntimeKey) {
+          useSessionGoalArmStore.getState().setArmed(true, goalArm.objectiveOverride)
+        }
         throw error
       }
     }
 
     // ---- New session from draft ----
     if (!options?.sessionId && draft?.open) {
-      const createdDraftSession = await materializeOpenDraftSession({
-        providerID,
-        modelID,
-        agent: trimmedAgent,
-        variant,
-      })
+      const createdDraftSession = await materializeOpenDraftSession(
+        {
+          providerID,
+          modelID,
+          agent: trimmedAgent,
+          variant,
+        },
+        options?.draftSnapshot,
+        expectedRuntimeKey,
+      )
+      if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
       if (!createdDraftSession) throw new Error("Failed to create session")
+      options?.onSessionMaterialized?.(createdDraftSession.sessionId, createdDraftSession.directory)
 
       const mergedAdditionalParts = createdDraftSession.syntheticParts?.length
         ? [...(additionalParts || []), ...createdDraftSession.syntheticParts]
@@ -1283,6 +1436,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
       }))
 
       await applyArmedGoal(createdDraftSession.sessionId, createdDraftSession.directory)
+      if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
       await routeMessage({
         sessionId: createdDraftSession.sessionId,
         directory: createdDraftSession.directory,
@@ -1305,6 +1459,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
             filename: a.filename,
           })),
         })),
+        expectedRuntimeKey,
       })
       return
     }
@@ -1365,6 +1520,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
     if (targetSessionId) {
       await applyArmedGoal(targetSessionId, currentSessionDirectory)
     }
+    if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
     await routeMessage({
       sessionId: targetSessionId || "",
       directory: currentSessionDirectory,
@@ -1387,6 +1543,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
           filename: a.filename,
         })),
       })),
+      expectedRuntimeKey,
     })
   },
 
