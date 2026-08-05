@@ -5,9 +5,9 @@ import { useConfigStore } from '@/stores/useConfigStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { createMessageQueueTarget, getMessageQueueKey, useMessageQueueStore, type QueuedMessage } from '@/stores/messageQueueStore';
 import { useAutoReviewStore } from '@/stores/useAutoReviewStore';
-import { useSessionUIStore } from '@/sync/session-ui-store';
+import { useSessionUIStore, type NewSessionDraftState } from '@/sync/session-ui-store';
 import { useSelectionStore } from '@/sync/selection-store';
-import { useInputStore } from '@/sync/input-store';
+import { useInputStore, type SyntheticContextPart } from '@/sync/input-store';
 import {
     ACCEPTED_ATTACHMENT_EXTENSIONS,
     ATTACHMENT_ACCEPT,
@@ -25,6 +25,7 @@ import { startReviewFlow } from '@/lib/reviewFlow';
 import { getRuntimeKey } from '@/lib/runtime-switch';
 import {
     createChatDraftIdentity,
+    getChatDraftIdentityKey,
     readChatDraft,
     writeChatDraft,
     type ChatDraftIdentity,
@@ -115,7 +116,7 @@ import {
     toProjectRelativeMentionPath,
     toServerFileUrl,
 } from './composer/attachments/filePaths';
-import { buildOutgoingMessage } from './composer/submit/buildOutgoingMessage';
+import { buildOutgoingMessage, type OutgoingMessage } from './composer/submit/buildOutgoingMessage';
 import {
     buildCommandVariables,
     canRunCommand,
@@ -159,7 +160,6 @@ const MAX_MOBILE_COMPOSER_LINES = 16;
  */
 const MOBILE_COMPOSER_BOUND_GAP_PX = 4;
 const EMPTY_QUEUE: QueuedMessage[] = [];
-const EMPTY_SENDING_IDS: string[] = [];
 const COMPACT_CHAT_PLACEHOLDER_MAX_WIDTH = 560;
 const renameFileForAttachmentCitation = (file: File, filename: string): File => {
     if (file.name === filename) {
@@ -187,6 +187,34 @@ const buildSkillMentionInstruction = (skillNames: string[]): string | null => {
     if (skillNames.length === 0) return null;
     const formatted = skillNames.map((name) => `/${name}`).join(', ');
     return `The user explicitly mentioned these skills in their message: ${formatted}. Use the corresponding skill tool when it is relevant to accomplishing the user's request.`;
+};
+
+type ComposerSubmissionOwner = {
+    runtimeKey: string;
+    sessionId: string | null;
+    directory: string | null;
+    draftToken: symbol | null;
+    draftIdentity: ChatDraftIdentity | null;
+};
+
+const isComposerSubmissionOwnerCurrent = (owner: ComposerSubmissionOwner): boolean => {
+    if (getRuntimeKey() !== owner.runtimeKey) return false;
+    const state = useSessionUIStore.getState();
+    if (owner.sessionId) {
+        if (state.currentSessionId !== owner.sessionId) return false;
+        const currentIdentity = createChatDraftIdentity(
+            owner.runtimeKey,
+            state.getDirectoryForSession(owner.sessionId) ?? useDirectoryStore.getState().currentDirectory,
+            owner.sessionId,
+        );
+        return !owner.draftIdentity
+            || (currentIdentity !== null
+                && getChatDraftIdentityKey(currentIdentity) === getChatDraftIdentityKey(owner.draftIdentity));
+    }
+    return state.currentSessionId === null
+        && state.newSessionDraft.open
+        && owner.draftToken !== null
+        && state.newSessionDraft.draftToken === owner.draftToken;
 };
 
 const hasUserMessages = (sessionId: string, directory?: string) => {
@@ -235,7 +263,7 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
     const initialDraftRef = React.useRef<string | null>(null);
     const initialDraftIdentityRef = React.useRef<ChatDraftIdentity | null>(null);
     const initialDraftSnapshotRef = React.useRef<ChatDraftSnapshot>({ text: '', confirmedMentions: new Set() });
-    const [message, setMessage] = React.useState(() => {
+    const [message, setMessageState] = React.useState(() => {
         const sessionId = useSessionUIStore.getState().currentSessionId;
         const identity = resolveChatDraftIdentity(sessionId);
         const snapshot = readChatDraft(identity);
@@ -246,6 +274,17 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
         }
         return snapshot.text;
     });
+    const messageRef = React.useRef(message);
+    const messageRevisionRef = React.useRef(0);
+    const setMessage = React.useCallback((next: React.SetStateAction<string>) => {
+        const value = typeof next === 'function'
+            ? next(messageRef.current)
+            : next;
+        if (value === messageRef.current) return;
+        messageRef.current = value;
+        messageRevisionRef.current += 1;
+        setMessageState(value);
+    }, []);
     const confirmedMentionsRef = React.useRef<Set<string>>(initialDraftSnapshotRef.current.confirmedMentions);
     const [inputMode, setInputMode] = React.useState<'normal' | 'shell'>('normal');
     const [isDragging, setIsDragging] = React.useState(false);
@@ -284,8 +323,6 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
     const commandRef = React.useRef<CommandAutocompleteHandle>(null);
     const skillRef = React.useRef<SkillAutocompleteHandle>(null);
     const snippetRef = React.useRef<SnippetAutocompleteHandle>(null);
-    // Ref to track current message value without triggering re-renders in effects
-    const messageRef = React.useRef(message);
     const currentChatDraftIdentityRef = React.useRef<ChatDraftIdentity | null>(initialDraftIdentityRef.current);
     const pendingPastedAttachmentFilenamesRef = React.useRef<Set<string>>(new Set());
 
@@ -321,13 +358,13 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
     const clearAbortPrompt = useSessionUIStore((s) => s.clearAbortPrompt);
     const attachedFiles = useInputStore((s) => s.attachedFiles);
     const addAttachedFile = useInputStore((s) => s.addAttachedFile);
-    const clearAttachedFiles = useInputStore((s) => s.clearAttachedFiles);
     const saveSessionAgentSelection = useSelectionStore((s) => s.saveSessionAgentSelection);
     const consumePendingInputText = useInputStore((s) => s.consumePendingInputText);
     const pendingPresetSubmit = useInputStore((s) => s.pendingPresetSubmit);
     const setPendingInputText = useInputStore((s) => s.setPendingInputText);
     const pendingInputText = useInputStore((s) => s.pendingInputText);
     const consumePendingSyntheticParts = useInputStore((s) => s.consumePendingSyntheticParts);
+    const restorePendingSyntheticParts = useInputStore((s) => s.restorePendingSyntheticParts);
     const acknowledgeSessionAbort = useSessionUIStore((s) => s.acknowledgeSessionAbort);
     const abortCurrentOperation = React.useCallback(
         (sessionIdOverride?: string) => sessionActions.abortCurrentOperation(sessionIdOverride ?? currentSessionId ?? ''),
@@ -668,7 +705,7 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
 
     // Message queue
     const messageQueueTarget = currentSessionId
-        ? createMessageQueueTarget(currentSessionId, currentSessionDirectoryForSync ?? currentDirectory)
+        ? createMessageQueueTarget(currentSessionId, currentSessionDirectoryForSync ?? currentDirectory, activeRuntimeKey)
         : null;
     const messageQueueKey = messageQueueTarget ? getMessageQueueKey(messageQueueTarget) : null;
     const followUpBehavior = useMessageQueueStore((state) => state.followUpBehavior);
@@ -682,17 +719,15 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
         )
     );
     const addToQueue = useMessageQueueStore((state) => state.addToQueue);
-    const clearQueue = useMessageQueueStore((state) => state.clearQueue);
-    const removeFromQueue = useMessageQueueStore((state) => state.removeFromQueue);
 
     // Inline comment drafts
     const inlineDraftSessionKey = currentSessionId ?? (newSessionDraftOpen ? 'draft' : '');
     const inlineDraftDirectory = currentSessionDirectoryForSync ?? currentDirectory;
     const inlineDraftTarget = React.useMemo<InlineCommentDraftTarget | null>(
         () => inlineDraftSessionKey && inlineDraftDirectory
-            ? { directory: inlineDraftDirectory, sessionKey: inlineDraftSessionKey }
+            ? { runtimeKey: activeRuntimeKey, directory: inlineDraftDirectory, sessionKey: inlineDraftSessionKey }
             : null,
-        [inlineDraftDirectory, inlineDraftSessionKey],
+        [activeRuntimeKey, inlineDraftDirectory, inlineDraftSessionKey],
     );
     const inlineDraftKey = inlineDraftTarget
         ? getInlineCommentDraftKey(activeRuntimeKey, inlineDraftTarget.directory, inlineDraftTarget.sessionKey)
@@ -842,7 +877,7 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                 }, 0);
             }
         }
-    }, [pendingInputText, consumePendingInputText]);
+    }, [pendingInputText, consumePendingInputText, setMessage]);
 
     const hasContent = message.trim().length > 0 || attachedFiles.length > 0 || hasDrafts;
     const hasQueuedMessages = queuedMessages.length > 0;
@@ -870,22 +905,74 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
     };
     const handleSubmitRef = React.useRef<(options?: SubmitOptions) => Promise<void>>(async () => {});
 
-    // Add message to queue instead of sending
+    const buildCapturedOutgoing = React.useCallback((input: {
+        queued: readonly QueuedMessage[];
+        composerText: string | null;
+        composerAttachments: readonly AttachedFile[];
+        inlineComments: readonly InlineCommentDraft[];
+        syntheticParts: readonly SyntheticContextPart[];
+        linkedIssueContext: string | null;
+        linkedPr: { instructions: string; context: string } | null;
+    }): OutgoingMessage => {
+        const availableSkillNames = new Set(
+            useSkillsStore.getState().skills.map((skill) => skill.name),
+        );
+        return buildOutgoingMessage(input, {
+            parseAgentMention: (text) => {
+                const { sanitizedText, mention } = parseAgentMentions(text, agents);
+                return { text: sanitizedText, agentName: mention?.name };
+            },
+            extractFileMentions: (text) => {
+                const { sanitizedText, attachments } = extractInlineFileMentions(text);
+                return { text: sanitizedText, attachments };
+            },
+            sanitizeAttachments: sanitizeAttachmentsForSend,
+            collectSkillNames: (text) => collectInlineSkillMentions(text, availableSkillNames),
+            appendComments: (text, comments) => appendInlineComments(text, comments as InlineCommentDraft[]),
+            buildSkillInstruction: buildSkillMentionInstruction,
+        });
+    }, [agents, extractInlineFileMentions, sanitizeAttachmentsForSend]);
+
+    // Add the current composer payload to the queue. Resolution happens now,
+    // so later runtime, project, agent and context changes cannot alter it.
     const handleQueueMessage = React.useCallback(() => {
         const inputSnapshot = getCurrentInputSnapshot();
         if (!inputSnapshot.hasContent || !currentSessionId || !messageQueueTarget) return;
 
-        const drafts = inlineDraftTarget ? consumeDrafts(inlineDraftTarget) : [];
-
-        let messageToQueue = inputSnapshot.message.replace(/^\n+|\n+$/g, '');
-        if (drafts.length > 0) {
-            messageToQueue = appendInlineComments(messageToQueue, drafts);
-        }
-        const attachmentsToQueue = sanitizeAttachmentsForSend(attachedFiles);
+        const owner: ComposerSubmissionOwner = {
+            runtimeKey: activeRuntimeKey,
+            sessionId: currentSessionId,
+            directory: normalizePath(currentSessionDirectoryForSync ?? currentDirectory),
+            draftToken: null,
+            draftIdentity: chatDraftIdentity,
+        };
+        const draftTarget = inlineDraftTarget ? { ...inlineDraftTarget } : null;
+        const drafts = draftTarget
+            ? [...useInlineCommentDraftStore.getState().getDrafts(draftTarget)]
+            : [];
+        const syntheticPartsSource = useInputStore.getState().pendingSyntheticParts;
+        const attachmentsSnapshot = [...attachedFiles];
+        const linkedIssueSnapshot = linkedIssue;
+        const linkedPrSnapshot = linkedPr;
+        const outgoing = buildCapturedOutgoing({
+            queued: [],
+            composerText: inputSnapshot.message,
+            composerAttachments: attachmentsSnapshot,
+            inlineComments: drafts,
+            syntheticParts: syntheticPartsSource ?? [],
+            linkedIssueContext: linkedIssueSnapshot?.contextText ?? null,
+            linkedPr: linkedPrSnapshot
+                ? { instructions: linkedPrSnapshot.instructionsText, context: linkedPrSnapshot.contextText }
+                : null,
+        });
+        if (outgoing.isEmpty) return;
 
         addToQueue(messageQueueTarget, {
-            content: messageToQueue,
-            attachments: attachmentsToQueue.length > 0 ? attachmentsToQueue : undefined,
+            content: outgoing.primaryText,
+            attachments: outgoing.primaryAttachments.length > 0 ? outgoing.primaryAttachments : undefined,
+            additionalParts: outgoing.additionalParts.length > 0 ? outgoing.additionalParts : undefined,
+            agentMentionName: outgoing.agentMentionName,
+            prepared: true,
             sendConfig: currentProviderId && currentModelId ? {
                 providerID: currentProviderId,
                 modelID: currentModelId,
@@ -894,26 +981,53 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
             } : undefined,
         });
 
-        // Clear input and attachments
-        // Note: confirmedMentionsRef is NOT cleared here because queued messages
-        // are processed later in handleSubmit which reads the ref via extractInlineFileMentions.
-        // The ref is cleared in handleSubmit after all queued messages are sent.
+        if (draftTarget && drafts.length > 0) {
+            consumeDrafts(draftTarget, drafts);
+        }
+        if (syntheticPartsSource) {
+            consumePendingSyntheticParts(syntheticPartsSource);
+        }
+        useInputStore.getState().removeAttachedFiles(attachmentsSnapshot.map((file) => file.id));
         setMessage('');
-        if (attachmentsToQueue.length > 0) {
-            clearAttachedFiles();
-        }
+        confirmedMentionsRef.current = new Set();
+        persistDraftImmediately(owner.draftIdentity, '');
+        messageHistory.reset();
+        setLinkedIssue((current) => current === linkedIssueSnapshot ? null : current);
+        setLinkedPr((current) => current === linkedPrSnapshot ? null : current);
 
-        if (!isMobile) {
-            composerRef.current?.focus();
-        }
-    }, [getCurrentInputSnapshot, currentSessionId, messageQueueTarget, inlineDraftTarget, attachedFiles, sanitizeAttachmentsForSend, addToQueue, clearAttachedFiles, isMobile, consumeDrafts, currentProviderId, currentModelId, currentAgentName, currentVariant]);
+        if (!isMobile) composerRef.current?.focus();
+    }, [
+        activeRuntimeKey,
+        addToQueue,
+        attachedFiles,
+        buildCapturedOutgoing,
+        chatDraftIdentity,
+        consumeDrafts,
+        consumePendingSyntheticParts,
+        currentAgentName,
+        currentDirectory,
+        currentModelId,
+        currentProviderId,
+        currentSessionDirectoryForSync,
+        currentSessionId,
+        currentVariant,
+        getCurrentInputSnapshot,
+        inlineDraftTarget,
+        isMobile,
+        linkedIssue,
+        linkedPr,
+        messageHistory,
+        messageQueueTarget,
+        persistDraftImmediately,
+        setMessage,
+    ]);
 
     const handleQueuedMessageEdit = React.useCallback((content: string) => {
         setMessage(content);
         setTimeout(() => {
             composerRef.current?.focus();
         }, 0);
-    }, []);
+    }, [setMessage]);
 
     const handleQueuedMessageSend = React.useCallback((messageId: string) => {
         // Force-sending from the queue during a busy session counts as steer
@@ -936,47 +1050,206 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
         setPrPickerOpen(true);
     }, []);
 
+    const inFlightComposerOwnersRef = React.useRef(new Set<string | symbol>());
+
     const handleSubmit = async (options?: SubmitOptions) => {
         const queuedOnly = options?.queuedOnly ?? false;
         const queuedMessageId = options?.queuedMessageId;
         const delivery = options?.delivery === 'steer' && sessionPhase !== 'idle' ? 'steer' : undefined;
+        const currentInputSnapshot = getCurrentInputSnapshot();
+        const displayedMessageSnapshot = currentInputSnapshot.message;
         const inputSnapshot = options?.presetText != null
             ? {
                 message: options.presetText,
                 hasContent: options.presetText.trim().length > 0 || attachedFiles.length > 0 || hasDrafts,
             }
-            : getCurrentInputSnapshot();
-        // A queued item stays in the queue until its own send resolves, so the
-        // auto-send hook may already be delivering one of these. Merging it here
-        // would send the same message twice (the window is seconds over a relay).
-        const sendingIds = messageQueueTarget
-            ? useMessageQueueStore.getState().sendingIds[getMessageQueueKey(messageQueueTarget)] ?? EMPTY_SENDING_IDS
-            : EMPTY_SENDING_IDS;
-        const queuedMessagesToSend = (queuedMessageId
-            ? queuedMessages.filter((message) => message.id === queuedMessageId)
-            : queuedMessages
-        ).filter((message) => !sendingIds.includes(message.id));
+            : { message: displayedMessageSnapshot, hasContent: currentInputSnapshot.hasContent };
+        const submittedMessageSnapshot = inputSnapshot.message;
+        const capturedSessionId = currentSessionId;
+        const capturedRuntimeKey = getRuntimeKey();
+        const capturedDraft: NewSessionDraftState | null = !capturedSessionId && newSessionDraftOpen
+            ? {
+                ...newSessionDraft,
+                syntheticParts: newSessionDraft.syntheticParts?.map((part) => ({ ...part })),
+            }
+            : null;
+        const capturedDirectory = normalizePath(
+            capturedSessionId
+                ? currentSessionDirectoryForSync ?? currentDirectory
+                : capturedDraft?.bootstrapPendingDirectory ?? capturedDraft?.directoryOverride ?? currentDirectory,
+        );
+        const owner: ComposerSubmissionOwner = {
+            runtimeKey: capturedRuntimeKey,
+            sessionId: capturedSessionId,
+            directory: capturedDirectory,
+            draftToken: capturedDraft?.draftToken ?? null,
+            draftIdentity: chatDraftIdentity,
+        };
+        const ownerClaim = capturedDraft?.draftToken
+            ?? `${capturedRuntimeKey}\n${capturedDirectory ?? ''}\n${capturedSessionId ?? 'draft'}`;
+        if (!queuedOnly && inFlightComposerOwnersRef.current.has(ownerClaim)) return;
+        if (!queuedOnly) inFlightComposerOwnersRef.current.add(ownerClaim);
 
-        if (queuedOnly && autoReviewRunning) {
-            return;
-        }
+        let releasePreparedQueueClaim = () => {};
+        try {
 
-        if (queuedOnly) {
-            if (queuedMessagesToSend.length === 0 || !currentSessionId) return;
-        } else if ((!inputSnapshot.hasContent && !hasQueuedMessages) || (!currentSessionId && !newSessionDraftOpen)) {
-            return;
-        }
+        const queueTarget = messageQueueTarget ? { ...messageQueueTarget } : null;
+        const queueAtStart = queueTarget
+            ? [...useMessageQueueStore.getState().getQueueForTarget(queueTarget)]
+            : [];
+        const queueIdsToClaim = (queuedMessageId
+            ? queueAtStart.filter((queued) => queued.id === queuedMessageId)
+            : queueAtStart
+        ).map((queued) => queued.id);
+        const queuedMessagesToSend = queueTarget
+            ? useMessageQueueStore.getState().claimMessages(queueTarget, queueIdsToClaim)
+            : [];
+        const releaseClaimedQueue = () => {
+            if (!queueTarget) return;
+            for (const queued of queuedMessagesToSend) {
+                useMessageQueueStore.getState().clearSending(queueTarget, queued.id);
+            }
+        };
+        releasePreparedQueueClaim = releaseClaimedQueue;
+        const completeClaimedQueue = () => {
+            if (!queueTarget) return;
+            for (const queued of queuedMessagesToSend) {
+                useMessageQueueStore.getState().removeFromQueue(queueTarget, queued.id);
+                useMessageQueueStore.getState().clearSending(queueTarget, queued.id);
+            }
+        };
 
+        const draftTarget = queuedOnly || !inlineDraftTarget ? null : { ...inlineDraftTarget };
+        const inlineDraftsSnapshot = draftTarget
+            ? [...useInlineCommentDraftStore.getState().getDrafts(draftTarget)]
+            : [];
+        const syntheticPartsSource = queuedOnly ? null : useInputStore.getState().pendingSyntheticParts;
+        const attachmentsSnapshot = queuedOnly ? [] : [...attachedFiles];
+        const linkedIssueSnapshot = queuedOnly ? null : linkedIssue;
+        const linkedPrSnapshot = queuedOnly ? null : linkedPr;
+        const confirmedMentionsSnapshot = new Set(confirmedMentionsRef.current);
+        const capturedMessageRevision = messageRevisionRef.current;
+        const composerOutgoing = queuedOnly ? null : buildCapturedOutgoing({
+            queued: [],
+            composerText: inputSnapshot.hasContent ? inputSnapshot.message : null,
+            composerAttachments: attachmentsSnapshot,
+            inlineComments: inlineDraftsSnapshot,
+            syntheticParts: syntheticPartsSource ?? [],
+            linkedIssueContext: linkedIssueSnapshot?.contextText ?? null,
+            linkedPr: linkedPrSnapshot
+                ? { instructions: linkedPrSnapshot.instructionsText, context: linkedPrSnapshot.contextText }
+                : null,
+        });
+        const preparedComposerMessage: QueuedMessage | null = composerOutgoing && !composerOutgoing.isEmpty
+            ? {
+                id: 'captured-composer',
+                content: composerOutgoing.primaryText,
+                attachments: composerOutgoing.primaryAttachments,
+                additionalParts: composerOutgoing.additionalParts,
+                agentMentionName: composerOutgoing.agentMentionName,
+                prepared: true,
+                createdAt: Date.now(),
+            }
+            : null;
+        const outgoing = buildCapturedOutgoing({
+            queued: preparedComposerMessage
+                ? [...queuedMessagesToSend, preparedComposerMessage]
+                : queuedMessagesToSend,
+            composerText: null,
+            composerAttachments: [],
+            inlineComments: [],
+            syntheticParts: [],
+            linkedIssueContext: null,
+            linkedPr: null,
+        });
         const capturedSendConfig = queuedOnly ? queuedMessagesToSend[0]?.sendConfig : undefined;
         const providerIdToSend = capturedSendConfig?.providerID ?? currentProviderId;
         const modelIdToSend = capturedSendConfig?.modelID ?? currentModelId;
         const agentNameToSend = capturedSendConfig?.agent ?? currentAgentName;
         const variantToSend = capturedSendConfig?.variant ?? currentVariant;
 
-        if (!providerIdToSend || !modelIdToSend) {
-            console.warn('Cannot send message: provider or model not selected');
-            return;
-        }
+        let consumedDrafts: InlineCommentDraft[] = [];
+        let consumedSyntheticParts: SyntheticContextPart[] = [];
+        let consumedAttachments: AttachedFile[] = [];
+        let clearedMessageRevision: number | null = null;
+        const consumeCapturedComposer = () => {
+            const ownerIsCurrent = isComposerSubmissionOwnerCurrent(owner);
+            if (draftTarget && inlineDraftsSnapshot.length > 0 && (owner.sessionId || ownerIsCurrent)) {
+                consumedDrafts = consumeDrafts(draftTarget, inlineDraftsSnapshot);
+            }
+            if (ownerIsCurrent && syntheticPartsSource) {
+                consumedSyntheticParts = consumePendingSyntheticParts(syntheticPartsSource) ?? [];
+            }
+            if (!ownerIsCurrent) return;
+
+            const attachmentIds = new Set(attachmentsSnapshot.map((file) => file.id));
+            consumedAttachments = useInputStore.getState().attachedFiles.filter((file) => attachmentIds.has(file.id));
+            useInputStore.getState().removeAttachedFiles(consumedAttachments.map((file) => file.id));
+
+            const currentInput = composerRef.current?.getValue() ?? messageRef.current;
+            if (messageRevisionRef.current === capturedMessageRevision && currentInput === displayedMessageSnapshot) {
+                setMessage('');
+                clearedMessageRevision = messageRevisionRef.current;
+                confirmedMentionsRef.current = new Set();
+                persistDraftImmediately(owner.draftIdentity, '');
+                messageHistory.reset();
+                setExpandedInput(false);
+            }
+        };
+        const restoreConsumedComposer = () => {
+            if (draftTarget && consumedDrafts.length > 0) {
+                useInlineCommentDraftStore.getState().restoreDrafts(draftTarget, consumedDrafts);
+            }
+            if (!isComposerSubmissionOwnerCurrent(owner)) return;
+            if (consumedSyntheticParts.length > 0) restorePendingSyntheticParts(consumedSyntheticParts);
+            if (consumedAttachments.length > 0) {
+                useInputStore.getState().restoreAttachedFiles(consumedAttachments);
+            }
+            if (
+                clearedMessageRevision !== null
+                && messageRevisionRef.current === clearedMessageRevision
+                && messageRef.current.length === 0
+            ) {
+                setMessage(submittedMessageSnapshot);
+                confirmedMentionsRef.current = new Set(confirmedMentionsSnapshot);
+                writeChatDraft(owner.draftIdentity, submittedMessageSnapshot, confirmedMentionsSnapshot);
+            }
+        };
+        const queueCapturedComposer = () => {
+            if (!queueTarget || !preparedComposerMessage || getRuntimeKey() !== capturedRuntimeKey) return;
+            addToQueue(queueTarget, {
+                content: preparedComposerMessage.content,
+                attachments: preparedComposerMessage.attachments,
+                additionalParts: preparedComposerMessage.additionalParts,
+                agentMentionName: preparedComposerMessage.agentMentionName,
+                prepared: true,
+                sendConfig: providerIdToSend && modelIdToSend ? {
+                    providerID: providerIdToSend,
+                    modelID: modelIdToSend,
+                    agent: agentNameToSend ?? undefined,
+                    variant: variantToSend ?? undefined,
+                } : undefined,
+            });
+            consumeCapturedComposer();
+            if (isComposerSubmissionOwnerCurrent(owner)) {
+                setLinkedIssue((current) => current === linkedIssueSnapshot ? null : current);
+                setLinkedPr((current) => current === linkedPrSnapshot ? null : current);
+            }
+        };
+
+        try {
+            if (queuedOnly && autoReviewRunning) return;
+
+            if (queuedOnly) {
+                if (queuedMessagesToSend.length === 0 || !capturedSessionId) return;
+            } else if ((!preparedComposerMessage && queuedMessagesToSend.length === 0) || (!capturedSessionId && !capturedDraft)) {
+                return;
+            }
+
+            if (!providerIdToSend || !modelIdToSend) {
+                console.warn('Cannot send message: provider or model not selected');
+                return;
+            }
 
         // Sending is authoritative: if a question prompt is open, dismiss it
         // so the prompt cannot linger or strand the session. The dismiss clears
@@ -987,12 +1260,13 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
         // queued-message auto-send hook delivers it as the next turn once the
         // rejected turn winds down and the session returns to idle. This avoids
         // aborting the turn (which would surface an "aborted" notice).
-        if (currentSessionId && !queuedOnly && autoReviewRunning) {
-            handleQueueMessage();
-            return;
-        }
+            if (capturedSessionId && !queuedOnly && autoReviewRunning) {
+                releaseClaimedQueue();
+                queueCapturedComposer();
+                return;
+            }
 
-        if (currentSessionId && !queuedOnly) {
+            if (capturedSessionId && !queuedOnly) {
             // Sending is authoritative for blocking prompts: deny pending
             // permissions and dismiss open questions for the session subtree,
             // then queue the message once if either was open. The deny/clear
@@ -1002,115 +1276,83 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
             // OpenCode runner. Instead we queue; the queued-message auto-send
             // hook delivers it as the next turn once the rejected turn winds
             // down and the session returns to idle (parity with #1740).
-            const [deniedPermissions, dismissedQuestions] = await Promise.all([
-                sessionActions.dismissOpenPermissionsForSession(currentSessionId),
-                sessionActions.dismissOpenQuestionsForSession(currentSessionId),
-            ]);
-            if (deniedPermissions || dismissedQuestions) {
-                handleQueueMessage();
-                return;
+                const [deniedPermissions, dismissedQuestions] = await Promise.all([
+                    sessionActions.dismissOpenPermissionsForSession(capturedSessionId, { expectedRuntimeKey: capturedRuntimeKey }),
+                    sessionActions.dismissOpenQuestionsForSession(capturedSessionId, { expectedRuntimeKey: capturedRuntimeKey }),
+                ]);
+                if (deniedPermissions || dismissedQuestions) {
+                    releaseClaimedQueue();
+                    queueCapturedComposer();
+                    return;
+                }
             }
-        }
 
-        const sendMessageOptions = delivery ? { delivery } : undefined;
+            const sendMessageOptions = {
+                ...(delivery ? { delivery } : {}),
+                expectedRuntimeKey: capturedRuntimeKey,
+                ...(capturedSessionId
+                    ? { sessionId: capturedSessionId, directory: capturedDirectory }
+                    : capturedDraft
+                        ? {
+                            draftSnapshot: capturedDraft,
+                            onSessionMaterialized: (sessionId: string, directory: string | null) => {
+                                owner.sessionId = sessionId;
+                                owner.directory = directory;
+                                owner.draftToken = null;
+                                owner.draftIdentity = createChatDraftIdentity(
+                                    capturedRuntimeKey,
+                                    directory,
+                                    sessionId,
+                                );
+                            },
+                        }
+                        : {}),
+            };
 
-        // Inline review comments and synthetic context are consumed before
-        // assembly so a failed send can restore exactly what it took.
-        const syntheticParts = consumePendingSyntheticParts();
-        const consumedDraftTarget = queuedOnly ? null : inlineDraftTarget;
-        const drafts: InlineCommentDraft[] = consumedDraftTarget
-            ? consumeDrafts(consumedDraftTarget)
-            : [];
+            let primaryText = outgoing.primaryText;
+            const { primaryAttachments, additionalParts, agentMentionName } = outgoing;
+            if (outgoing.isEmpty) return;
 
-        const availableSkillNames = new Set(
-            useSkillsStore.getState().skills.map((skill) => skill.name),
-        );
-
-        const outgoing = buildOutgoingMessage({
-            queued: queuedMessagesToSend,
-            composerText: !queuedOnly && inputSnapshot.hasContent ? inputSnapshot.message : null,
-            composerAttachments: attachedFiles,
-            inlineComments: drafts,
-            syntheticTexts: syntheticParts?.map((part) => part.text) ?? [],
-            linkedIssueContext: linkedIssue?.contextText ?? null,
-            linkedPr: linkedPr
-                ? { instructions: linkedPr.instructionsText, context: linkedPr.contextText }
-                : null,
-        }, {
-            parseAgentMention: (text) => {
-                const { sanitizedText, mention } = parseAgentMentions(text, agents);
-                return { text: sanitizedText, agentName: mention?.name };
-            },
-            extractFileMentions: (text) => {
-                const { sanitizedText, attachments } = extractInlineFileMentions(text);
-                return { text: sanitizedText, attachments };
-            },
-            sanitizeAttachments: sanitizeAttachmentsForSend,
-            collectSkillNames: (text) => collectInlineSkillMentions(text, availableSkillNames),
-            appendComments: (text, comments) =>
-                appendInlineComments(text, comments as InlineCommentDraft[]),
-            buildSkillInstruction: buildSkillMentionInstruction,
-        });
-
-        let primaryText = outgoing.primaryText;
-        const { primaryAttachments, additionalParts, agentMentionName } = outgoing;
-
-        if (outgoing.isEmpty) return;
-
-        // Clear queue and input
-        if (messageQueueTarget && queuedMessageId) {
-            removeFromQueue(messageQueueTarget, queuedMessageId);
-        } else if (messageQueueTarget && hasQueuedMessages) {
-            clearQueue(messageQueueTarget);
-        }
-        if (!queuedOnly) {
-            setMessage('');
-            confirmedMentionsRef.current.clear();
-            // Clear per-session draft on submit
-            persistDraftImmediately(chatDraftIdentity, '');
-            messageHistory.reset();
-            if (attachedFiles.length > 0) {
-                clearAttachedFiles();
-            }
-            // Close expanded input overlay when submitting
-            setExpandedInput(false);
-        }
-
-        if (isMobile) {
-            composerRef.current?.blur();
-        }
+            if (isMobile && isComposerSubmissionOwnerCurrent(owner)) composerRef.current?.blur();
 
         // Local slash commands, normal mode only.
-        const parsedCommand = inputMode === 'normal' ? parseSlashCommand(primaryText) : null;
-        if (parsedCommand) {
+            const parsedCommand = !queuedOnly && queuedMessagesToSend.length === 0 && inputMode === 'normal'
+                ? parseSlashCommand(primaryText)
+                : null;
+            if (parsedCommand) {
             const { name: commandName, argument } = parsedCommand;
 
             // Commands that manipulate session state or open UI rather than
             // sending a message.
-            if (commandName === 'undo' && currentSessionId) {
-                await useSessionUIStore.getState().handleSlashUndo(currentSessionId);
+            if (commandName === 'undo' && capturedSessionId) {
+                consumeCapturedComposer();
+                await useSessionUIStore.getState().handleSlashUndo(capturedSessionId);
                 scrollToBottom?.();
                 return;
             }
-            if (commandName === 'redo' && currentSessionId) {
-                await useSessionUIStore.getState().handleSlashRedo(currentSessionId);
+            if (commandName === 'redo' && capturedSessionId) {
+                consumeCapturedComposer();
+                await useSessionUIStore.getState().handleSlashRedo(capturedSessionId);
                 scrollToBottom?.();
                 return;
             }
-            if (commandName === 'timeline' && currentSessionId) {
+            if (commandName === 'timeline' && capturedSessionId) {
+                consumeCapturedComposer();
                 setTimelineDialogOpen(true);
                 return;
             }
-            if (commandName === 'handoff-review' && currentSessionId && !isMobile && !isVSCodeRuntime()) {
+            if (commandName === 'handoff-review' && capturedSessionId && !isMobile && !isVSCodeRuntime()) {
+                consumeCapturedComposer();
                 setReviewDialogOpen(true);
                 return;
             }
-            if (commandName === 'compact' && currentSessionId) {
+            if (commandName === 'compact' && capturedSessionId) {
                 try {
-                    await sessionActions.waitForConnectionOrThrow();
-                    const compactDirectory = useSessionUIStore.getState().getDirectoryForSession(currentSessionId) || currentDirectory || undefined;
-                    await opencodeClient.summarizeSession(currentSessionId, currentProviderId, currentModelId, compactDirectory);
+                    await sessionActions.waitForConnectionOrThrow(capturedRuntimeKey);
+                    consumeCapturedComposer();
+                    await opencodeClient.summarizeSession(capturedSessionId, providerIdToSend, modelIdToSend, capturedDirectory ?? undefined);
                 } catch (error) {
+                    restoreConsumedComposer();
                     toast.error(error instanceof Error ? error.message : t('chat.chatInput.toast.compactFailed'));
                 }
                 return;
@@ -1120,15 +1362,17 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
             // send them as one message.
             const command = findMagicPromptCommand(commandName);
             const commandIsAvailable = command !== null && canRunCommand(command, {
-                hasSession: Boolean(currentSessionId),
-                hasDraft: newSessionDraftOpen,
+                hasSession: Boolean(capturedSessionId),
+                hasDraft: Boolean(capturedDraft),
             });
             if (command && commandIsAvailable) {
                 const variables = buildCommandVariables(command, argument);
                 try {
-                    await sessionActions.waitForConnectionOrThrow();
+                    await sessionActions.waitForConnectionOrThrow(capturedRuntimeKey);
                     const visibleText = await renderMagicPrompt(command.visiblePrompt, variables.visible);
                     const instructionsText = await renderMagicPrompt(command.instructionsPrompt, variables.instructions);
+                    if (getRuntimeKey() !== capturedRuntimeKey) return;
+                    consumeCapturedComposer();
                     await sendMessage(
                         visibleText,
                         providerIdToSend,
@@ -1141,79 +1385,72 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                         inputMode,
                         sendMessageOptions,
                     );
+                    completeClaimedQueue();
                     scrollToBottom?.();
                 } catch (error) {
+                    releaseClaimedQueue();
+                    restoreConsumedComposer();
                     toast.error(error instanceof Error ? error.message : t(command.errorToastKey));
                 }
                 return;
             }
-        }
-
-        const currentSessionDirectory = currentSessionId
-            ? useSessionUIStore.getState().getDirectoryForSession(currentSessionId) || currentDirectory
-            : currentDirectory;
-        const shouldAddResponseStyle = newSessionDraftOpen || (currentSessionId ? !hasUserMessages(currentSessionId, currentSessionDirectory) : false);
-        if (shouldAddResponseStyle) {
-            const responseStyleInstruction = await fetchResponseStyleInstruction().catch(() => null);
-            if (responseStyleInstruction) {
-                additionalParts.push({
-                    text: wrapSystemReminder(responseStyleInstruction),
-                    synthetic: true,
-                });
             }
-        }
 
-        try {
-            const expandText = useSnippetsStore.getState().expandText;
-            primaryText = await expandText(primaryText);
-            for (const part of additionalParts) {
-                if (!part.synthetic) part.text = await expandText(part.text);
+            const shouldAddResponseStyle = Boolean(capturedDraft)
+                || (capturedSessionId ? !hasUserMessages(capturedSessionId, capturedDirectory ?? undefined) : false);
+            if (shouldAddResponseStyle) {
+                const responseStyleInstruction = await fetchResponseStyleInstruction().catch(() => null);
+                if (getRuntimeKey() !== capturedRuntimeKey) return;
+                if (responseStyleInstruction) {
+                    additionalParts.push({
+                        text: wrapSystemReminder(responseStyleInstruction),
+                        synthetic: true,
+                    });
+                }
             }
-        } catch (error) {
-            console.warn('[ChatInput] Failed to expand snippets, sending original text:', error);
-        }
 
-        // Collect all attachments for error recovery
-        const allAttachments = [
-            ...primaryAttachments,
-            ...additionalParts.flatMap(p => p.attachments ?? []),
-        ];
-
-        const sendPromise = sendMessage(
-            primaryText,
-            providerIdToSend,
-            modelIdToSend,
-            agentNameToSend,
-            primaryAttachments,
-            agentMentionName,
-            additionalParts.length > 0 ? additionalParts : undefined,
-            variantToSend,
-            inputMode,
-            sendMessageOptions,
-        );
-        const restoreConsumedDrafts = () => {
-            if (consumedDraftTarget && drafts.length > 0) {
-                useInlineCommentDraftStore.getState().restoreDrafts(consumedDraftTarget, drafts);
+            try {
+                const expandText = useSnippetsStore.getState().expandText;
+                primaryText = await expandText(primaryText);
+                if (getRuntimeKey() !== capturedRuntimeKey) return;
+                for (const part of additionalParts) {
+                    if (!part.synthetic) part.text = await expandText(part.text);
+                    if (getRuntimeKey() !== capturedRuntimeKey) return;
+                }
+            } catch (error) {
+                console.warn('[ChatInput] Failed to expand snippets, sending original text:', error);
             }
-        };
 
-        if (typeof window === 'undefined') {
-            scrollToBottom?.();
-        } else {
-            window.requestAnimationFrame(() => {
+            if (getRuntimeKey() !== capturedRuntimeKey) return;
+            consumeCapturedComposer();
+
+            if (typeof window === 'undefined') {
                 scrollToBottom?.();
-            });
-        }
+            } else {
+                window.requestAnimationFrame(() => scrollToBottom?.());
+            }
 
-        void sendPromise.then(() => {
-            // Clear linked issue after successful message send
-            if (linkedIssue) {
-                setLinkedIssue(null);
-            }
-            if (linkedPr) {
-                setLinkedPr(null);
-            }
-        }).catch((error: unknown) => {
+            try {
+                await sendMessage(
+                    primaryText,
+                    providerIdToSend,
+                    modelIdToSend,
+                    agentNameToSend,
+                    primaryAttachments,
+                    agentMentionName,
+                    additionalParts.length > 0 ? additionalParts : undefined,
+                    variantToSend,
+                    inputMode,
+                    sendMessageOptions,
+                );
+                completeClaimedQueue();
+                if (isComposerSubmissionOwnerCurrent(owner)) {
+                    setLinkedIssue((current) => current === linkedIssueSnapshot ? null : current);
+                    setLinkedPr((current) => current === linkedPrSnapshot ? null : current);
+                }
+            } catch (error: unknown) {
+                releaseClaimedQueue();
+                restoreConsumedComposer();
             const rawMessage =
                 error instanceof Error
                     ? error.message
@@ -1222,14 +1459,7 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                         : String(error ?? '');
             const normalized = rawMessage.toLowerCase();
 
-            console.error('Message send failed:', rawMessage || error);
-            restoreConsumedDrafts();
-
-            const currentInput = composerRef.current?.getValue() ?? messageRef.current;
-            if (newSessionDraftOpen && inputSnapshot.message && (!currentInput || currentInput === inputSnapshot.message)) {
-                setMessage(inputSnapshot.message);
-                writeChatDraft(chatDraftIdentity, inputSnapshot.message, confirmedMentionsRef.current);
-            }
+                console.error('Message send failed:', rawMessage || error);
 
             const isSoftNetworkError =
                 normalized.includes('timeout') ||
@@ -1244,28 +1474,26 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
 
             if (normalized.includes('payload too large') || normalized.includes('413') || normalized.includes('entity too large')) {
                 toast.error(t('chat.chatInput.toast.attachmentsTooLarge'));
-                if (allAttachments.length > 0) {
-                    useInputStore.getState().setAttachedFiles(allAttachments);
-                }
                 return;
             }
 
             if (isSoftNetworkError) {
-                if (allAttachments.length > 0) {
-                    useInputStore.getState().setAttachedFiles(allAttachments);
+                if (consumedAttachments.length > 0) {
                     toast.error(t('chat.chatInput.toast.sendAttachmentsFailed'));
                 }
                 return;
             }
 
-            if (allAttachments.length > 0) {
-                useInputStore.getState().setAttachedFiles(allAttachments);
-            }
             toast.error(rawMessage || t('chat.chatInput.toast.messageSendFailed'));
-        });
+            }
 
-        if (!isMobile) {
-            composerRef.current?.focus();
+            if (!isMobile && isComposerSubmissionOwnerCurrent(owner)) composerRef.current?.focus();
+        } finally {
+            releaseClaimedQueue();
+        }
+        } finally {
+            releasePreparedQueueClaim();
+            if (!queuedOnly) inFlightComposerOwnersRef.current.delete(ownerClaim);
         }
     };
 

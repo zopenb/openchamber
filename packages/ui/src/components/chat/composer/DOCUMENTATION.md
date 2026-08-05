@@ -91,7 +91,9 @@ and the send path reading the same grammar.
   inline comments and context into OpenCode's one-primary-plus-parts shape. The
   oldest queued message becomes primary; **inline comments attach to the last
   body the user authored** rather than becoming their own part; PR instructions
-  precede the PR diff.
+  precede the PR diff. Submission captures one runtime/session-or-draft owner;
+  when a draft materializes, ownership moves to the server-confirmed session and
+  canonical directory before success cleanup or failure restoration continues.
 - `state/useComposerDraft.ts` — a draft belongs to a (runtime, directory,
   session) identity. Writes are debounced while typing but forced at every edge
   where the page may stop running, because a pending timer is not a saved

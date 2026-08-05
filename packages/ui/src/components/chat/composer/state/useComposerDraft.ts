@@ -176,7 +176,6 @@ export function useComposerDraft(options: ComposerDraftOptions): ComposerDraftCo
 
         clearPending();
         skipNextPersistRef.current = true;
-        messageRef.current = '';
         confirmedMentionsRef.current = new Set();
         setMessage('');
     }), [clearPending, confirmedMentionsRef, messageRef, setMessage]);
