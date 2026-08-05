@@ -3,8 +3,8 @@ import type { Session } from '@opencode-ai/sdk/v2';
 import type { SessionGroup, SessionNode } from '../types';
 import { normalizePath } from '../utils';
 import type { MainTab } from '@/stores/useUIStore';
-import { useUIStore } from '@/stores/useUIStore';
 import { useSessionUIStore } from '@/sync/session-ui-store';
+import type { DirectoryOwner } from '../sessionOwnership';
 
 type ProjectSection = {
   project: { id: string; normalizedPath: string };
@@ -14,9 +14,12 @@ type ProjectSection = {
 type Args = {
   projectSections: ProjectSection[];
   activeProjectId: string | null;
+  activeProjectSessionsReady: boolean;
   activeSessionByProject: Map<string, string>;
   setActiveSessionByProject: React.Dispatch<React.SetStateAction<Map<string, string>>>;
   currentSessionId: string | null;
+  currentSessionOwnerProjectId: string | null;
+  newWorktreeDialogOpen: boolean;
   handleSessionSelect: (sessionId: string, sessionDirectory: string | null) => void;
   newSessionDraftOpen: boolean;
   mobileVariant: boolean;
@@ -25,13 +28,67 @@ type Args = {
   setSessionSwitcherOpen: (open: boolean) => void;
 };
 
+type MissingProjectSessionSelection =
+  | { kind: 'preserve-current' }
+  | { kind: 'defer-current' }
+  | { kind: 'open-draft' }
+  | { kind: 'select-session'; sessionId: string }
+  | { kind: 'none' };
+
+export function resolveMissingProjectSessionSelection<T>({
+  activeProjectId,
+  activeProjectSessionsReady,
+  currentSessionId,
+  currentSessionOwnerProjectId,
+  projectMap,
+  rememberedSessionId,
+  fallbackSessionId,
+}: {
+  activeProjectId: string;
+  activeProjectSessionsReady: boolean;
+  currentSessionId: string | null;
+  currentSessionOwnerProjectId: string | null;
+  projectMap: ReadonlyMap<string, T> | undefined;
+  rememberedSessionId: string | undefined;
+  fallbackSessionId: string | null;
+}): MissingProjectSessionSelection {
+  if (currentSessionId && currentSessionOwnerProjectId === activeProjectId) {
+    return { kind: 'preserve-current' };
+  }
+
+  if (currentSessionId && currentSessionOwnerProjectId === null && projectMap?.has(currentSessionId)) {
+    return { kind: 'preserve-current' };
+  }
+
+  if (!activeProjectSessionsReady) {
+    return { kind: 'defer-current' };
+  }
+
+  if (!projectMap || projectMap.size === 0) {
+    return { kind: 'open-draft' };
+  }
+
+  const remembered = rememberedSessionId && projectMap.has(rememberedSessionId)
+    ? rememberedSessionId
+    : null;
+  const targetSessionId = remembered ?? fallbackSessionId;
+  if (!targetSessionId || targetSessionId === currentSessionId) {
+    return { kind: 'none' };
+  }
+
+  return { kind: 'select-session', sessionId: targetSessionId };
+}
+
 export const useProjectSessionSelection = (args: Args): void => {
   const {
     projectSections,
     activeProjectId,
+    activeProjectSessionsReady,
     activeSessionByProject,
     setActiveSessionByProject,
     currentSessionId,
+    currentSessionOwnerProjectId,
+    newWorktreeDialogOpen,
     handleSessionSelect,
     newSessionDraftOpen,
     mobileVariant,
@@ -56,8 +113,8 @@ export const useProjectSessionSelection = (args: Args): void => {
       const projectMap = metaByProject.get(projectId)!;
       nodes.forEach((node) => {
         const sessionDirectory = normalizePath(
-          node.worktree?.path
-          ?? (node.session as Session & { directory?: string | null }).directory
+          (node.session as Session & { directory?: string | null }).directory
+          ?? node.worktree?.path
           ?? fallbackDirectory
           ?? projectRoot,
         );
@@ -73,14 +130,13 @@ export const useProjectSessionSelection = (args: Args): void => {
 
     projectSections.forEach((section) => {
       section.groups.forEach((group) => {
+        if (group.isArchivedBucket) return;
         visitNodes(section.project.id, section.project.normalizedPath, group.directory, group.sessions);
       });
     });
 
     return { metaByProject, firstSessionByProject };
   }, [projectSections]);
-
-  const previousActiveProjectRef = React.useRef<string | null>(null);
 
   React.useLayoutEffect(() => {
     if (!activeProjectId) {
@@ -91,11 +147,7 @@ export const useProjectSessionSelection = (args: Args): void => {
       return;
     }
 
-    if (useUIStore.getState().isNewWorktreeDialogOpen) {
-      return;
-    }
-
-    if (previousActiveProjectRef.current === activeProjectId) {
+    if (newWorktreeDialogOpen) {
       return;
     }
 
@@ -103,10 +155,22 @@ export const useProjectSessionSelection = (args: Args): void => {
     if (!section) {
       return;
     }
-    previousActiveProjectRef.current = activeProjectId;
     const projectMap = projectSessionMeta.metaByProject.get(activeProjectId);
 
-    if (currentSessionId && projectMap && projectMap.has(currentSessionId)) {
+    const selection = resolveMissingProjectSessionSelection({
+      activeProjectId,
+      activeProjectSessionsReady,
+      currentSessionId,
+      currentSessionOwnerProjectId,
+      projectMap,
+      rememberedSessionId: activeSessionByProject.get(activeProjectId),
+      fallbackSessionId: projectSessionMeta.firstSessionByProject.get(activeProjectId)?.id ?? null,
+    });
+
+    if (selection.kind === 'preserve-current') {
+      if (!currentSessionId || !projectMap?.has(currentSessionId)) {
+        return;
+      }
       setActiveSessionByProject((prev) => {
         if (prev.get(activeProjectId) === currentSessionId) {
           return prev;
@@ -118,16 +182,13 @@ export const useProjectSessionSelection = (args: Args): void => {
       return;
     }
 
-    // Path A' — currentSessionId is set but not in stale projectMap.
-    // Preserve user's explicit selection when the projectMap exists but
-    // is missing the session (worktree data not yet loaded). For
-    // empty projects (projectMap is undefined), fall through to Path B
-    // so a new session draft is opened.
-    if (currentSessionId && projectMap) {
+    // Ownership may lag while a newly selected worktree is discovered. Keep
+    // this project transition pending so authoritative ownership can retry it.
+    if (selection.kind === 'defer-current') {
       return;
     }
 
-    if (!projectMap || projectMap.size === 0) {
+    if (selection.kind === 'open-draft') {
       setActiveMainTab('chat');
       if (mobileVariant) {
         setSessionSwitcherOpen(false);
@@ -139,24 +200,23 @@ export const useProjectSessionSelection = (args: Args): void => {
       return;
     }
 
-    const rememberedSessionId = activeSessionByProject.get(activeProjectId);
-    const remembered = rememberedSessionId && projectMap.has(rememberedSessionId)
-      ? rememberedSessionId
-      : null;
-    const fallback = projectSessionMeta.firstSessionByProject.get(activeProjectId)?.id ?? null;
-    const targetSessionId = remembered ?? fallback;
-    if (!targetSessionId || targetSessionId === currentSessionId) {
+    if (selection.kind !== 'select-session') {
       return;
     }
-    const targetDirectory = projectMap.get(targetSessionId)?.directory ?? null;
-    handleSessionSelect(targetSessionId, targetDirectory);
+    const targetDirectory = projectMap?.get(selection.sessionId)?.directory
+      ?? useSessionUIStore.getState().getDirectoryForSession(selection.sessionId)
+      ?? null;
+    handleSessionSelect(selection.sessionId, targetDirectory);
   }, [
     activeProjectId,
+    activeProjectSessionsReady,
     activeSessionByProject,
     currentSessionId,
+    currentSessionOwnerProjectId,
     handleSessionSelect,
     newSessionDraftOpen,
     mobileVariant,
+    newWorktreeDialogOpen,
     openNewSessionDraft,
     projectSections,
     projectSessionMeta,
@@ -187,18 +247,23 @@ export const useProjectSessionSelection = (args: Args): void => {
 
 type ProjectSessionSelectionEffectProps = Omit<
   Args,
-  'activeSessionByProject' | 'setActiveSessionByProject' | 'currentSessionId' | 'newSessionDraftOpen'
+  'activeSessionByProject' | 'setActiveSessionByProject' | 'currentSessionId' | 'currentSessionOwnerProjectId' | 'newSessionDraftOpen'
 > & {
+  sessionOwnersById: ReadonlyMap<string, DirectoryOwner>;
   initialActiveSessionByProject: Map<string, string>;
   persistActiveSessionByProject: (value: Map<string, string>) => void;
 };
 
 export const ProjectSessionSelectionEffect: React.FC<ProjectSessionSelectionEffectProps> = ({
+  sessionOwnersById,
   initialActiveSessionByProject,
   persistActiveSessionByProject,
   ...args
 }) => {
   const currentSessionId = useSessionUIStore((state) => state.currentSessionId);
+  const currentSessionOwnerProjectId = currentSessionId
+    ? sessionOwnersById.get(currentSessionId)?.projectId ?? null
+    : null;
   const newSessionDraftOpen = useSessionUIStore((state) => Boolean(state.newSessionDraft?.open));
   const [activeSessionByProject, setActiveSessionByProject] = React.useState(
     () => new Map(initialActiveSessionByProject),
@@ -208,6 +273,7 @@ export const ProjectSessionSelectionEffect: React.FC<ProjectSessionSelectionEffe
     activeSessionByProject,
     setActiveSessionByProject,
     currentSessionId,
+    currentSessionOwnerProjectId,
     newSessionDraftOpen,
   });
   React.useEffect(() => {

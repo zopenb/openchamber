@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Session } from '@opencode-ai/sdk/v2';
 import type { SessionGroup, SessionNode } from '../types';
+import { resolveMissingProjectSessionSelection } from './useProjectSessionSelection';
 
 // ---------------------------------------------------------------------------
 // Helper: simulate the projectSessionMeta computation from the hook
@@ -28,8 +29,8 @@ function computeProjectMeta(projectSections: ProjectSection[]) {
     const projectMap = metaByProject.get(projectId)!;
     nodes.forEach((node) => {
       const sessionDirectory = (
-        node.worktree?.path
-        ?? (node.session as Session & { directory?: string | null }).directory
+        (node.session as Session & { directory?: string | null }).directory
+        ?? node.worktree?.path
         ?? fallbackDirectory
         ?? projectRoot
       ).replace(/\\/g, '/').replace(/\/+$/, '');
@@ -46,6 +47,7 @@ function computeProjectMeta(projectSections: ProjectSection[]) {
 
   projectSections.forEach((section) => {
     section.groups.forEach((group) => {
+      if (group.isArchivedBucket) return;
       visitNodes(section.project.id, section.project.normalizedPath, group.directory, group.sessions);
     });
   });
@@ -258,5 +260,105 @@ describe('useProjectSessionSelection — worktree session click race', () => {
     // which opens a new session draft for the empty project
     const guardWouldFire = Boolean(currentSessionId && projectMap);
     expect(guardWouldFire).toBe(false);
+  });
+});
+
+describe('resolveMissingProjectSessionSelection', () => {
+  const projectAMap = new Map([['project-a-session', null]]);
+  const projectBMap = new Map([
+    ['project-b-first', null],
+    ['project-b-remembered', null],
+  ]);
+  test('selects the target project remembered session when ownership proves the current session is foreign', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'project-b',
+      activeProjectSessionsReady: true,
+      currentSessionId: 'project-a-session',
+      currentSessionOwnerProjectId: 'project-a',
+      projectMap: projectBMap,
+      rememberedSessionId: 'project-b-remembered',
+      fallbackSessionId: 'project-b-first',
+    })).toEqual({ kind: 'select-session', sessionId: 'project-b-remembered' });
+  });
+
+  test('falls back to the target project first session when no remembered session is valid', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'project-b',
+      activeProjectSessionsReady: true,
+      currentSessionId: 'project-a-session',
+      currentSessionOwnerProjectId: 'project-a',
+      projectMap: projectBMap,
+      rememberedSessionId: 'missing-session',
+      fallbackSessionId: 'project-b-first',
+    })).toEqual({ kind: 'select-session', sessionId: 'project-b-first' });
+  });
+
+  test('preserves a stale worktree selection when authoritative ownership is the active project', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'project-a',
+      activeProjectSessionsReady: true,
+      currentSessionId: 'unindexed-worktree-session',
+      currentSessionOwnerProjectId: 'project-a',
+      projectMap: projectAMap,
+      rememberedSessionId: undefined,
+      fallbackSessionId: 'project-a-session',
+    })).toEqual({ kind: 'preserve-current' });
+  });
+
+  test('defers while authoritative sessions or worktree topology are unresolved', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'project-b',
+      activeProjectSessionsReady: false,
+      currentSessionId: 'unindexed-worktree-session',
+      currentSessionOwnerProjectId: null,
+      projectMap: projectBMap,
+      rememberedSessionId: undefined,
+      fallbackSessionId: 'project-b-first',
+    })).toEqual({ kind: 'defer-current' });
+  });
+
+  test('retries a deferred selection once project session ownership is ready', () => {
+    const input = {
+      activeProjectId: 'project-b',
+      currentSessionId: 'unindexed-worktree-session',
+      projectMap: projectBMap,
+      rememberedSessionId: undefined,
+      fallbackSessionId: 'project-b-first',
+    };
+
+    expect(resolveMissingProjectSessionSelection({
+      ...input,
+      activeProjectSessionsReady: false,
+      currentSessionOwnerProjectId: null,
+    })).toEqual({ kind: 'defer-current' });
+    expect(resolveMissingProjectSessionSelection({
+      ...input,
+      activeProjectSessionsReady: true,
+      currentSessionOwnerProjectId: null,
+    })).toEqual({ kind: 'select-session', sessionId: 'project-b-first' });
+  });
+
+  test('opens a draft for an empty target project instead of retaining a foreign session', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'empty-project',
+      activeProjectSessionsReady: true,
+      currentSessionId: 'project-a-session',
+      currentSessionOwnerProjectId: 'project-a',
+      projectMap: new Map(),
+      rememberedSessionId: undefined,
+      fallbackSessionId: null,
+    })).toEqual({ kind: 'open-draft' });
+  });
+
+  test('does not treat an unresolved empty project as authoritative empty', () => {
+    expect(resolveMissingProjectSessionSelection({
+      activeProjectId: 'empty-project',
+      activeProjectSessionsReady: false,
+      currentSessionId: 'project-a-session',
+      currentSessionOwnerProjectId: 'project-a',
+      projectMap: new Map(),
+      rememberedSessionId: undefined,
+      fallbackSessionId: null,
+    })).toEqual({ kind: 'defer-current' });
   });
 });

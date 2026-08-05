@@ -521,6 +521,15 @@ const SessionSidebarComponent: React.FC<SessionSidebarProps> = ({
     }));
   }, [globalActiveSessions, isVSCode, knownSessionDirectories, liveFallbackSessions]);
 
+  const ownershipSessions = React.useMemo(() => {
+    const merged = [...globalActiveSessions];
+    const seenIds = new Set(merged.map((session) => session.id));
+    for (const session of liveFallbackSessions) {
+      if (!seenIds.has(session.id)) merged.push(session);
+    }
+    return merged;
+  }, [globalActiveSessions, liveFallbackSessions]);
+
   const persistenceSessions = React.useMemo(
     () => [...globalActiveSessions, ...archivedSessions],
     [archivedSessions, globalActiveSessions],
@@ -1100,8 +1109,8 @@ const SessionSidebarComponent: React.FC<SessionSidebarProps> = ({
 
   const isSessionsLoading = useSessionUIStore((state) => state.isLoading);
   const sessionOwnership = React.useMemo(
-    () => createSessionOwnershipIndex(sessions, normalizedProjects, availableWorktreesByProject, isVSCode, archivedSessions),
-    [archivedSessions, availableWorktreesByProject, isVSCode, normalizedProjects, sessions],
+    () => createSessionOwnershipIndex(ownershipSessions, normalizedProjects, availableWorktreesByProject, isVSCode, archivedSessions),
+    [archivedSessions, availableWorktreesByProject, isVSCode, normalizedProjects, ownershipSessions],
   );
   useAuthoritativeSessionCleanup({
     enabled: isVisible,
@@ -1817,6 +1826,13 @@ const SessionSidebarComponent: React.FC<SessionSidebarProps> = ({
       <ProjectSessionSelectionEffect
         projectSections={projectSections}
         activeProjectId={activeProjectId}
+        activeProjectSessionsReady={hasAuthoritativeGlobalSessions
+          && !isWorktreeTopologyLoading
+          && !unresolvedWorktreeProjectPaths.has(
+            normalizedProjects.find((project) => project.id === activeProjectId)?.normalizedPath ?? '',
+          )}
+        sessionOwnersById={sessionOwnership.bySessionId}
+        newWorktreeDialogOpen={newWorktreeDialogOpen}
         initialActiveSessionByProject={initialActiveSessionByProject}
         persistActiveSessionByProject={persistActiveSessionByProject}
         handleSessionSelect={stableHandleSessionSelect}
