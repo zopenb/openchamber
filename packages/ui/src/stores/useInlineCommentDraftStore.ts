@@ -7,6 +7,7 @@ import { createDeferredSafeJSONStorage } from './utils/safeStorage';
 export type InlineCommentSource = 'diff' | 'plan' | 'file' | 'preview-console' | 'preview-annotation' | 'terminal' | 'pr-comment' | 'pr-check';
 
 export type InlineCommentDraftTarget = {
+  runtimeKey?: string;
   directory: string;
   sessionKey: string;
 };
@@ -38,7 +39,7 @@ interface InlineCommentDraftActions {
   removeDraft: (target: InlineCommentDraftTarget, draftId: string) => void;
   clearDrafts: (target: InlineCommentDraftTarget) => void;
   getDrafts: (target: InlineCommentDraftTarget) => InlineCommentDraft[];
-  consumeDrafts: (target: InlineCommentDraftTarget) => InlineCommentDraft[];
+  consumeDrafts: (target: InlineCommentDraftTarget, expectedDrafts?: readonly InlineCommentDraft[]) => InlineCommentDraft[];
   restoreDrafts: (target: InlineCommentDraftTarget, drafts: InlineCommentDraft[]) => void;
   getDraftCount: (target: InlineCommentDraftTarget) => number;
   hasDrafts: (target: InlineCommentDraftTarget) => boolean;
@@ -68,7 +69,7 @@ export const getInlineCommentDraftKey = (runtimeKey: string, directory: string, 
 };
 
 const getCurrentKey = (target: InlineCommentDraftTarget): string | null =>
-  getInlineCommentDraftKey(getRuntimeKey(), target.directory, target.sessionKey);
+  getInlineCommentDraftKey(target.runtimeKey ?? getRuntimeKey(), target.directory, target.sessionKey);
 
 const serializedEntryBytes = (key: string, value: unknown): number =>
   encoder.encode(`${JSON.stringify(key)}:${JSON.stringify(value)}`).byteLength;
@@ -247,11 +248,28 @@ export const useInlineCommentDraftStore = create<InlineCommentDraftStore>()(
           const key = getCurrentKey(target);
           return key ? get().drafts[key] ?? EMPTY_INLINE_COMMENT_DRAFTS : EMPTY_INLINE_COMMENT_DRAFTS;
         },
-        consumeDrafts: (target) => {
+        consumeDrafts: (target, expectedDrafts) => {
           const key = getCurrentKey(target);
           if (!key) return [];
-          const drafts = [...(get().drafts[key] ?? [])].sort((left, right) => left.createdAt - right.createdAt);
-          if (drafts.length > 0) set((state) => removeDraftKey(state, key));
+          const current = get().drafts[key] ?? [];
+          const expectedById = expectedDrafts
+            ? new Map(expectedDrafts.map((draft) => [draft.id, draft]))
+            : null;
+          const drafts = current
+            .filter((draft) => !expectedById || expectedById.get(draft.id) === draft)
+            .sort((left, right) => left.createdAt - right.createdAt);
+          if (drafts.length === 0) return [];
+          const consumedIds = new Set(drafts.map((draft) => draft.id));
+          set((state) => {
+            const bucket = state.drafts[key] ?? [];
+            const remaining = bucket.filter((draft) => !consumedIds.has(draft.id));
+            if (remaining.length === bucket.length) return state;
+            if (remaining.length === 0) return removeDraftKey(state, key);
+            return {
+              drafts: { ...state.drafts, [key]: remaining },
+              touchedAt: { ...state.touchedAt, [key]: Date.now() },
+            };
+          });
           return drafts;
         },
         restoreDrafts: (target, draftsToRestore) => {
