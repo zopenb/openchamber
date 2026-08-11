@@ -234,6 +234,25 @@ describe('OpenCode lifecycle', () => {
     warn.mockRestore();
   });
 
+  it('probes external OpenCode health without a managed child process', async () => {
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ healthy: true }),
+    }));
+    const runtime = createRuntime({}, {
+      openCodePort: 45678,
+      openCodeProcess: null,
+      isExternalOpenCode: true,
+      isOpenCodeReady: true,
+    });
+
+    await expect(runtime.probeOpenCodeHealth()).resolves.toBe(true);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:45678/global/health',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+
   it('does not mistake a live managed process wrapper for an exited child', async () => {
     const close = vi.fn(async () => {});
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

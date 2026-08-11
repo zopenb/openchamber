@@ -416,8 +416,8 @@ export const createOpenCodeLifecycleRuntime = (deps) => {
     });
   };
 
-  const isOpenCodeProcessHealthy = async () => {
-    if (!state.openCodeProcess || !state.openCodePort) {
+  const isOpenCodeEndpointHealthy = async () => {
+    if (!state.openCodePort) {
       return false;
     }
 
@@ -436,6 +436,13 @@ export const createOpenCodeLifecycleRuntime = (deps) => {
     } catch {
       return false;
     }
+  };
+
+  const isOpenCodeProcessHealthy = async () => {
+    if (!state.openCodeProcess) {
+      return false;
+    }
+    return isOpenCodeEndpointHealthy();
   };
 
   const probeExternalOpenCode = async (port, origin) => {
@@ -1017,7 +1024,7 @@ export const createOpenCodeLifecycleRuntime = (deps) => {
       return healthProbePromise;
     }
 
-    healthProbePromise = isOpenCodeProcessHealthy()
+    healthProbePromise = isOpenCodeEndpointHealthy()
       .then((healthy) => {
         lastHealthProbeResult = { at: now(), healthy };
         return healthy;
@@ -1127,6 +1134,7 @@ export const createOpenCodeLifecycleRuntime = (deps) => {
     bootstrapOpenCodeAtStartup,
     startHealthMonitoring,
     triggerHealthCheck,
+    probeOpenCodeHealth,
     waitForPortRelease,
   };
 };
