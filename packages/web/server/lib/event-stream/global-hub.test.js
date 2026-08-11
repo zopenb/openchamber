@@ -41,6 +41,58 @@ async function waitForAssertion(assertion) {
 }
 
 describe('createGlobalMessageStreamHub', () => {
+  it('requests the global stream without durable sync duplicates', async () => {
+    const requestedUrls = [];
+    const hub = createGlobalMessageStreamHub({
+      buildOpenCodeUrl: (pathname) => `http://127.0.0.1:4096${pathname}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      upstreamReconnectDelayMs: 100,
+      fetchImpl: async (url) => {
+        requestedUrls.push(url);
+        return createSseResponse();
+      },
+    });
+
+    try {
+      hub.start();
+      await waitForAssertion(() => {
+        expect(requestedUrls.length).toBeGreaterThan(0);
+      });
+      expect(new URL(requestedUrls[0]).searchParams.get('includeSync')).toBe('false');
+    } finally {
+      hub.stop();
+    }
+  });
+
+  it('drops sync events returned by older OpenCode servers', async () => {
+    const received = [];
+    const hub = createGlobalMessageStreamHub({
+      buildOpenCodeUrl: (pathname) => `http://127.0.0.1:4096${pathname}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      upstreamReconnectDelayMs: 100,
+      fetchImpl: async () => createSseResponse({
+        blocks: [
+          'id: evt-sync\ndata: {"payload":{"type":"sync","syncEvent":{"id":"evt-sync"}}}\n\n',
+          'id: evt-status\ndata: {"payload":{"type":"session.status","properties":{}}}\n\n',
+        ],
+      }),
+    });
+    hub.subscribeEvent((event) => {
+      received.push(event.payload.type);
+    });
+
+    try {
+      hub.start();
+      await waitForAssertion(() => {
+        expect(received).toContain('session.status');
+      });
+      expect(received).toEqual(['session.status']);
+      expect(hub.replayAfter('evt-sync')).toEqual([]);
+    } finally {
+      hub.stop();
+    }
+  });
+
   it('continues fanout when an event subscriber throws', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const received = [];

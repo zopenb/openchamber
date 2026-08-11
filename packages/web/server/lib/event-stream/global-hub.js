@@ -67,7 +67,9 @@ export function createGlobalMessageStreamHub({
       buildUrl: () => {
         buildUrlFailed = false;
         try {
-          return new URL(buildOpenCodeUrl('/global/event', ''));
+          const url = new URL(buildOpenCodeUrl('/global/event', ''));
+          url.searchParams.set('includeSync', 'false');
+          return url;
         } catch {
           buildUrlFailed = true;
           throw new Error('OpenCode service unavailable');
@@ -86,6 +88,9 @@ export function createGlobalMessageStreamHub({
       },
       onEvent(event) {
         const normalized = normalizeEvent(event);
+        if (normalized.payload?.type === 'sync') {
+          return;
+        }
         if (normalized.eventId) {
           replay.push(normalized);
           if (replay.length > replayLimit) {
