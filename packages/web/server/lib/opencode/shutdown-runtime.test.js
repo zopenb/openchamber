@@ -55,4 +55,21 @@ describe('graceful shutdown runtime', () => {
     expect(warnSpy).not.toHaveBeenCalledWith('Server close timeout reached, forcing shutdown');
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('closes remaining HTTP connections when graceful close times out', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const server = {
+      close: vi.fn(),
+      closeAllConnections: vi.fn(),
+    };
+
+    const runtime = createRuntime(server);
+    const shutdown = runtime.gracefulShutdown({ exitProcess: false });
+    await vi.advanceTimersByTimeAsync(1000);
+    await shutdown;
+
+    expect(warnSpy).toHaveBeenCalledWith('Server close timeout reached, forcing shutdown');
+    expect(server.closeAllConnections).toHaveBeenCalledTimes(1);
+  });
 });

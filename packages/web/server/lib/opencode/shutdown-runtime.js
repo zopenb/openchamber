@@ -110,6 +110,7 @@ export const createGracefulShutdownRuntime = (dependencies) => {
           new Promise((resolve) => {
             closeTimeout = setTimeout(() => {
               console.warn('Server close timeout reached, forcing shutdown');
+              server.closeAllConnections?.();
               resolve();
             }, shutdownTimeoutMs);
           }),
