@@ -1123,6 +1123,7 @@ const waitForAgentPresence = (...args) => openCodeLifecycleRuntime.waitForAgentP
 const refreshOpenCodeAfterConfigChange = (...args) => openCodeLifecycleRuntime.refreshOpenCodeAfterConfigChange(...args);
 const startHealthMonitoring = () => openCodeLifecycleRuntime.startHealthMonitoring(HEALTH_CHECK_INTERVAL);
 const triggerHealthCheck = () => openCodeLifecycleRuntime.triggerHealthCheck();
+const probeOpenCodeHealth = () => openCodeLifecycleRuntime.probeOpenCodeHealth();
 const scheduledTasksRuntime = createScheduledTasksRuntime({
   projectConfigRuntime,
   listProjects: async () => {
@@ -1527,6 +1528,7 @@ async function main(options = {}) {
         apiOnly,
       };
     },
+    getOpenCodeHealth: probeOpenCodeHealth,
     // Port this instance serves on and the active tunnel's public URL (if
     // any), for /api/system/info. Resolved lazily because the tunnel runtime
     // is created after these base routes are registered.

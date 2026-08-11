@@ -69,6 +69,7 @@ export const registerServerStatusRoutes = (app, dependencies) => {
     serverStartedAt,
     gracefulShutdown,
     getHealthSnapshot,
+    getOpenCodeHealth = null,
     // Port this OpenChamber instance serves on and the tunnel public URL (if
     // a tunnel is active). Exposed on /api/system/info so the UI can surface
     // the active instance's service URLs. Optional: older wiring omits them
@@ -242,6 +243,12 @@ export const registerServerStatusRoutes = (app, dependencies) => {
 
   app.get('/health', async (_req, res) => {
     const serverId = await resolveServerId();
+    const healthSnapshot = getHealthSnapshot();
+    if (typeof getOpenCodeHealth === 'function') {
+      const openCodeHealthy = await getOpenCodeHealth().catch(() => false);
+      healthSnapshot.openCodeRunning = Boolean(healthSnapshot.openCodePort && openCodeHealthy);
+      healthSnapshot.isOpenCodeReady = openCodeHealthy;
+    }
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
@@ -249,7 +256,7 @@ export const registerServerStatusRoutes = (app, dependencies) => {
       runtime: runtimeName,
       compatibility,
       ...(serverId ? { serverId } : {}),
-      ...getHealthSnapshot(),
+      ...healthSnapshot,
     });
   });
 

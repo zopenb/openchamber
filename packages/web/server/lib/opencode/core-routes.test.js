@@ -9,6 +9,32 @@ describe('core-routes', () => {
     vi.useRealTimers();
   });
 
+  it('reports live OpenCode health instead of a stale readiness snapshot', async () => {
+    const app = express();
+    const getOpenCodeHealth = vi.fn(async () => false);
+    registerServerStatusRoutes(app, {
+      gracefulShutdown: vi.fn(async () => {}),
+      getHealthSnapshot: () => ({
+        openCodePort: 4096,
+        openCodeRunning: true,
+        isOpenCodeReady: true,
+      }),
+      getOpenCodeHealth,
+      openchamberVersion: '1.0.0',
+      runtimeName: 'test',
+      express,
+    });
+
+    const response = await request(app).get('/health').expect(200);
+
+    expect(response.body).toMatchObject({
+      status: 'ok',
+      openCodeRunning: false,
+      isOpenCodeReady: false,
+    });
+    expect(getOpenCodeHealth).toHaveBeenCalledTimes(1);
+  });
+
   it('should call gracefulShutdown with exitProcess: true on /api/system/shutdown', async () => {
     const app = express();
     let shutdownOpts = null;
