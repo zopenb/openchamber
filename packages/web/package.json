@@ -1,6 +1,6 @@
 {
   "name": "@openchamber/web",
-  "version": "1.18.2",
+  "version": "1.18.2-zopen.1",
   "private": false,
   "type": "module",
   "main": "./server/index.js",
