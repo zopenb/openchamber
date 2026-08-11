@@ -20,6 +20,7 @@ import {
 } from './lib/commands-session.js';
 import { formatModelsOutput } from './lib/commands-models.js';
 import { formatProjectLine } from './lib/commands-projects.js';
+import { getForegroundShutdownExitCode } from './lib/commands-serve.js';
 import { resolveTargetPort } from './lib/cli-api-target.js';
 import { DEFAULT_TUNNEL_PROVIDER_CAPABILITIES } from './lib/cli-tunnel-capabilities.js';
 import {
@@ -991,6 +992,14 @@ describe('cli entry detection', () => {
     };
 
     expect(normalizeCliEntryPath(unresolvedPath, realpath)).toBe(path.resolve(unresolvedPath));
+  });
+});
+
+describe('foreground shutdown', () => {
+  it('treats a handled SIGTERM as a successful process-manager stop', () => {
+    expect(getForegroundShutdownExitCode('SIGTERM')).toBe(0);
+    expect(getForegroundShutdownExitCode('SIGINT')).toBe(130);
+    expect(getForegroundShutdownExitCode('SIGQUIT')).toBe(131);
   });
 });
 

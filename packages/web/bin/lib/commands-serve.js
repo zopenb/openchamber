@@ -23,6 +23,12 @@ import {
 
 const DAEMON_READY_TIMEOUT_MS = 30000;
 
+const getForegroundShutdownExitCode = (signal) => {
+  if (signal === 'SIGINT') return 130;
+  if (signal === 'SIGQUIT') return 131;
+  return 0;
+};
+
 function createServeCommand({
   serverPath,
   bunBin,
@@ -251,8 +257,7 @@ async function serveCommand(options) {
         cleanupFiles();
         setForegroundServerActive(false);
         setForegroundShutdown(null);
-        const exitCode = signal === 'SIGINT' ? 130 : signal === 'SIGQUIT' ? 131 : 143;
-        process.exit(exitCode);
+        process.exit(getForegroundShutdownExitCode(signal));
       };
 
       // Expose shutdown to the global SIGINT handler.
@@ -421,4 +426,4 @@ async function serveCommand(options) {
   return serveCommand;
 }
 
-export { createServeCommand };
+export { createServeCommand, getForegroundShutdownExitCode };
